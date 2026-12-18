@@ -1,0 +1,1510 @@
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local TS = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+local lp = Players.LocalPlayer
+
+----------------------------------------------------------------- AJUSTES
+local LOGO_URL = "https://raw.githubusercontent.com/hernapepellote2011-star/Nav/main/5968863.png"
+local GEMINI_MODEL = "gemini-flash-latest" -- cámbialo si Google renombra el modelo
+
+----------------------------------------------------------------- GUI raíz
+local function rootGui()
+	local ok, g = pcall(function() return gethui and gethui() end)
+	if ok and g then return g end
+	local ok2, c = pcall(function() return game:GetService("CoreGui") end)
+	if ok2 and c then return c end
+	return lp:WaitForChild("PlayerGui")
+end
+local hostGui = rootGui()
+pcall(function() local o = hostGui:FindFirstChild("ClaudeBrowser") if o then o:Destroy() end end)
+local gui = Instance.new("ScreenGui")
+gui.Name = "ClaudeBrowser"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 999
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+if not pcall(function() gui.Parent = hostGui end) then gui.Parent = lp:WaitForChild("PlayerGui") end
+
+----------------------------------------------------------------- datos guardados
+local SAVE = "ClaudeBrowser.json"
+local data = {bookmarks = {}, history = {}, darkPage = false, geminiKey = ""}
+pcall(function()
+	if isfile and isfile(SAVE) then
+		local d = HttpService:JSONDecode(readfile(SAVE))
+		if type(d) == "table" then
+			data.bookmarks = d.bookmarks or {}
+			data.history = d.history or {}
+			data.darkPage = d.darkPage == true
+			data.geminiKey = type(d.geminiKey) == "string" and d.geminiKey or ""
+		end
+	end
+end)
+local function save()
+	pcall(function() if writefile then writefile(SAVE, HttpService:JSONEncode(data)) end end)
+end
+
+----------------------------------------------------------------- colores
+local C = {
+	strip = Color3.fromRGB(32, 33, 36), bar = Color3.fromRGB(53, 54, 58),
+	omni = Color3.fromRGB(32, 33, 36), text = Color3.fromRGB(232, 234, 237),
+	dim = Color3.fromRGB(154, 160, 166), blue = Color3.fromRGB(138, 180, 248),
+	hover = Color3.fromRGB(78, 80, 85), red = Color3.fromRGB(232, 80, 70),
+	orange = Color3.fromRGB(217, 119, 87),
+}
+local PAGE = {
+	light = {bg = Color3.fromRGB(255, 255, 255), text = Color3.fromRGB(32, 33, 36), dim = Color3.fromRGB(95, 99, 104),
+		link = Color3.fromRGB(26, 13, 171), code = Color3.fromRGB(241, 243, 244), line = Color3.fromRGB(218, 220, 224)},
+	dark = {bg = Color3.fromRGB(32, 33, 36), text = Color3.fromRGB(232, 234, 237), dim = Color3.fromRGB(154, 160, 166),
+		link = Color3.fromRGB(138, 180, 248), code = Color3.fromRGB(48, 49, 52), line = Color3.fromRGB(95, 99, 104)},
+}
+local function P() return data.darkPage and PAGE.dark or PAGE.light end
+
+----------------------------------------------------------------- helpers de UI
+local function new(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props or {}) do o[k] = v end
+	if parent then o.Parent = parent end
+	return o
+end
+local function round(o, r) new("UICorner", {CornerRadius = UDim.new(0, r)}, o) return o end
+local function pad(o, l, t, r, b)
+	new("UIPadding", {PaddingLeft = UDim.new(0, l or 0), PaddingTop = UDim.new(0, t or 0),
+		PaddingRight = UDim.new(0, r or l or 0), PaddingBottom = UDim.new(0, b or t or 0)}, o)
+end
+local function hoverFx(b, normalT, hoverT, hoverColor)
+	b.MouseEnter:Connect(function()
+		if hoverColor then b.BackgroundColor3 = hoverColor end
+		b.BackgroundTransparency = hoverT
+	end)
+	b.MouseLeave:Connect(function() b.BackgroundTransparency = normalT end)
+end
+local function iconBtn(txt, w, parent)
+	local b = new("TextButton", {Size = UDim2.new(0, w, 0, w), BackgroundColor3 = C.hover, BackgroundTransparency = 1,
+		Text = txt, TextColor3 = C.text, Font = Enum.Font.GothamMedium, TextSize = 17, AutoButtonColor = false}, parent)
+	round(b, w / 2)
+	hoverFx(b, 1, 0.3)
+	return b
+end
+local function cut(s, n)
+	s = tostring(s or "")
+	local l = utf8.len(s)
+	if l and l > n then return s:sub(1, (utf8.offset(s, n + 1) or (#s + 1)) - 1) .. "…" end
+	return s
+end
+local function hostOf(url)
+	local h = (url or ""):match("^%a+://([^/]+)") or url or ""
+	return (h:gsub("^www%.", ""))
+end
+local function hue(s)
+	local h = 0
+	for i = 1, #s do h = (h * 31 + s:byte(i)) % 360 end
+	return Color3.fromHSV(h / 360, 0.55, 0.78)
+end
+local function esc(s) return (s:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")) end
+
+local function makeDraggable(handle, target, canDrag)
+	local st = {moved = false}
+	local dragging, startIn, startPos = false, nil, nil
+	handle.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			if canDrag and not canDrag() then return end
+			dragging, st.moved = true, false
+			startIn, startPos = i.Position, target.Position
+			i.Changed:Connect(function()
+				if i.UserInputState == Enum.UserInputState.End then dragging = false end
+			end)
+		end
+	end)
+	UIS.InputChanged:Connect(function(i)
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+			local d = i.Position - startIn
+			if d.Magnitude > 6 then st.moved = true end
+			target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+	return st
+end
+
+----------------------------------------------------------------- red
+local reqFn = (syn and syn.request) or (http and http.request) or http_request or request
+local UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+local DESK = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
+-- fetch(url, {method=, body=, headers={}}) -> código, cuerpo
+local function fetch(url, opts)
+	opts = opts or {}
+	local method = opts.method or "GET"
+	local headers = {["User-Agent"] = UA, ["Accept-Language"] = "es-ES,es;q=0.9,en;q=0.8"}
+	for k, v in pairs(opts.headers or {}) do headers[k] = v end
+	if reqFn then
+		local ok, res = pcall(reqFn, {Url = url, Method = method, Headers = headers, Body = opts.body})
+		if ok and type(res) == "table" and type(res.Body) == "string" then
+			return res.StatusCode or 200, res.Body
+		end
+	end
+	if method == "GET" then
+		local ok, body = pcall(function() return game:HttpGet(url) end)
+		if ok and type(body) == "string" then return 200, body end
+		return nil, tostring(body)
+	end
+	return nil, "tu ejecutor no tiene función request"
+end
+
+local function urlencode(s) return (s:gsub("[^%w%-_%.~]", function(c) return string.format("%%%02X", c:byte()) end)) end
+local function urldecode(s)
+	s = s:gsub("+", " ")
+	return (s:gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end))
+end
+
+----------------------------------------------------------------- entidades y URLs
+local ENT = {amp = "&", lt = "<", gt = ">", quot = '"', apos = "'", nbsp = " ", mdash = "—", ndash = "–", hellip = "…",
+	copy = "©", reg = "®", laquo = "«", raquo = "»", lsquo = "‘", rsquo = "’", ldquo = "“", rdquo = "”", middot = "·",
+	bull = "•", euro = "€", times = "×", deg = "°", trade = "™", iexcl = "¡", iquest = "¿", aacute = "á", eacute = "é",
+	iacute = "í", oacute = "ó", uacute = "ú", ntilde = "ñ", Ntilde = "Ñ", Aacute = "Á", Eacute = "É", Iacute = "Í",
+	Oacute = "Ó", Uacute = "Ú", uuml = "ü", ccedil = "ç", agrave = "à", egrave = "è"}
+local function codepoint(n)
+	if n == 160 then return " " end
+	if n and n > 31 and n < 0x10FFFF then
+		local ok, c = pcall(utf8.char, n)
+		if ok then return c end
+	end
+	return ""
+end
+local function decode(s)
+	if not s:find("&", 1, true) then return s end
+	s = s:gsub("&#[xX](%x+);", function(h) return codepoint(tonumber(h, 16)) end)
+	s = s:gsub("&#(%d+);", function(d) return codepoint(tonumber(d)) end)
+	s = s:gsub("&(%a+);", function(n) return ENT[n] or ("&" .. n .. ";") end)
+	return s
+end
+
+local function resolve(base, href)
+	if not href or href == "" then return nil end
+	local h = decode(href):match("^%s*(.-)%s*$")
+	local low = h:lower()
+	if h == "" or h:sub(1, 1) == "#" or low:find("^javascript:") or low:find("^mailto:") or low:find("^tel:") or low:find("^data:") then
+		return nil
+	end
+	if h:find("uddg=", 1, true) then
+		local enc = h:match("uddg=([^&]+)")
+		if enc then return urldecode(enc) end
+	end
+	if h:match("^https?://") then return h end
+	local scheme = (base or ""):match("^(https?):") or "https"
+	if h:match("^//") then return scheme .. ":" .. h end
+	base = (base or ""):gsub("#.*$", "")
+	local origin = base:match("^(https?://[^/?]+)")
+	if not origin then return nil end
+	if h:sub(1, 1) == "/" then return origin .. h end
+	if h:sub(1, 1) == "?" then return (base:gsub("%?.*$", "")) .. h end
+	local b2 = base:gsub("%?.*$", "")
+	if b2:match("^https?://[^/]+$") then b2 = b2 .. "/" end
+	local dir = b2:match("^(.*/)") or (origin .. "/")
+	while true do
+		if h:sub(1, 3) == "../" then
+			h = h:sub(4)
+			local up = dir:match("^(https?://.+/)[^/]+/$")
+			if up and #up > #origin then dir = up end
+		elseif h:sub(1, 2) == "./" then
+			h = h:sub(3)
+		else
+			break
+		end
+	end
+	return dir .. h
+end
+
+local function toURL(input)
+	input = (input or ""):match("^%s*(.-)%s*$")
+	if input == "" then return nil end
+	if input:match("^about:") or input:match("^view%-source:") then return input end
+	if input:match("^https?://") then return input end
+	if not input:find("%s") and input:find("[%w]%.[%a]") then return "https://" .. input end
+	return "https://html.duckduckgo.com/html/?q=" .. urlencode(input)
+end
+
+----------------------------------------------------------------- IMÁGENES (cola, caché, tamaños, conversión)
+local canImg = (writefile and getcustomasset) and true or false
+local assetCache, pending, imgQueue = {}, {}, {}
+local imgActive, MAX_ACTIVE = 0, 4
+
+local function pngSize(b)
+	if #b < 24 then return end
+	local ok, w, h = pcall(string.unpack, ">I4I4", b, 17)
+	if ok then return w, h end
+end
+local function jpgSize(b)
+	local i, n = 3, #b
+	while i < n - 9 do
+		if b:byte(i) ~= 0xFF then
+			i += 1
+		else
+			local m = b:byte(i + 1)
+			if m == 0xFF then
+				i += 1
+			elseif m >= 0xC0 and m <= 0xCF and m ~= 0xC4 and m ~= 0xC8 and m ~= 0xCC then
+				local ok, h, w = pcall(string.unpack, ">I2I2", b, i + 5)
+				if ok then return w, h end
+				return
+			elseif m == 0xD8 or m == 0x01 or (m >= 0xD0 and m <= 0xD7) then
+				i += 2
+			else
+				local ok, len = pcall(string.unpack, ">I2", b, i + 2)
+				if not ok or len < 2 then return end
+				i += 2 + len
+			end
+		end
+	end
+end
+
+-- Descarga una imagen. Si no es PNG/JPG (SVG, WEBP, GIF, AVIF…) la convierte a PNG con wsrv.nl
+local function fetchImageBody(url)
+	local function try(u)
+		local code, body = fetch(u, {headers = {Accept = "image/png,image/jpeg,image/*;q=0.8"}})
+		if code and type(body) == "string" and #body > 100 then
+			if body:sub(1, 4) == "\137PNG" then return body, "png" end
+			if body:sub(1, 2) == "\255\216" then return body, "jpg" end
+		end
+	end
+	local b, e = try(url)
+	if b then return b, e end
+	if url:find("^https?://") and not url:find("wsrv.nl", 1, true) then
+		return try("https://wsrv.nl/?url=" .. urlencode(url) .. "&output=png&w=900")
+	end
+end
+
+local function pump()
+	while imgActive < MAX_ACTIVE and #imgQueue > 0 do
+		local job = table.remove(imgQueue, 1)
+		if job.stale and job.stale() then
+			pending[job.url] = nil
+		else
+			imgActive += 1
+			task.spawn(function()
+				local okRun = pcall(function()
+					local body, ext = fetchImageBody(job.url)
+					if not body then assetCache[job.url] = false return end
+					local w, h
+					if ext == "png" then w, h = pngSize(body) else w, h = jpgSize(body) end
+					local fname = "cb_" .. HttpService:GenerateGUID(false) .. "." .. ext
+					writefile(fname, body)
+					assetCache[job.url] = {asset = getcustomasset(fname), w = w, h = h}
+				end)
+				if not okRun and assetCache[job.url] == nil then assetCache[job.url] = false end
+				imgActive -= 1
+				pending[job.url] = nil
+				local c = assetCache[job.url] or nil
+				for _, cb in ipairs(job.cbs) do pcall(cb, c) end
+				pump()
+			end)
+		end
+	end
+end
+
+-- getImage(url, cb(c|nil), staleFn)  ·  c = {asset=, w=, h=}
+local function getImage(url, cb, stale)
+	if not canImg or not url then cb(nil) return end
+	local c = assetCache[url]
+	if c ~= nil then cb(c or nil) return end
+	local job = pending[url]
+	if job then job.cbs[#job.cbs + 1] = cb return end
+	job = {url = url, cbs = {cb}, stale = stale}
+	pending[url] = job
+	imgQueue[#imgQueue + 1] = job
+	pump()
+end
+
+local favCache = {}
+local function getFavicon(host, cb)
+	if favCache[host] then cb(favCache[host]) return end
+	if host == "" then return end
+	getImage("https://www.google.com/s2/favicons?domain=" .. host .. "&sz=64", function(c)
+		if c then favCache[host] = c.asset cb(c.asset) end
+	end)
+end
+
+-- ajusta la caja al tamaño real de la imagen
+local function sizeBox(box, c, maxW, maxH)
+	local w, h = c.w, c.h
+	local sc = box:FindFirstChildOfClass("UISizeConstraint")
+	if w and h and w > 0 and h > 0 then
+		if w <= 3 or h <= 3 then box:Destroy() return false end
+		local dw = math.min(w, maxW)
+		local dh = dw * h / w
+		if dh > maxH then dh = maxH dw = dh * w / h end
+		box.Size = UDim2.new(1, 0, 0, math.max(8, math.floor(dh)))
+		if sc then sc.MaxSize = Vector2.new(math.max(8, math.floor(dw)), math.max(8, math.floor(dh))) end
+	else
+		box.Size = UDim2.new(1, 0, 0, 200)
+		if sc then sc.MaxSize = Vector2.new(maxW, 200) end
+	end
+	return true
+end
+
+----------------------------------------------------------------- parser HTML
+local function stripTag(s, tag)
+	local low = s:lower()
+	local out, pos = {}, 1
+	while true do
+		local a = low:find("<" .. tag .. "[%s>/]", pos)
+		if not a then break end
+		local _, e = low:find("</" .. tag .. ">", a, true)
+		out[#out + 1] = s:sub(pos, a - 1)
+		if not e then pos = #s + 1 break end
+		pos = e + 1
+	end
+	out[#out + 1] = s:sub(pos)
+	return table.concat(out)
+end
+
+local function getAttr(attrs, name)
+	if not attrs then return nil end
+	attrs = " " .. attrs
+	for _, nm in ipairs({name, name:upper()}) do
+		local v = attrs:match("%s" .. nm .. '%s*=%s*"([^"]*)"') or attrs:match("%s" .. nm .. "%s*=%s*'([^']*)'")
+			or attrs:match("%s" .. nm .. "%s*=%s*([^%s\"'>]+)")
+		if v then return v end
+	end
+	return nil
+end
+
+local function chunkWord(w)
+	local n = utf8.len(w)
+	if not n or n <= 40 then return {w} end
+	local out, i = {}, 1
+	while i <= n do
+		local a = utf8.offset(w, i)
+		local b = (utf8.offset(w, i + 40) or (#w + 1)) - 1
+		out[#out + 1] = w:sub(a, b)
+		i += 40
+	end
+	return out
+end
+
+local MAXW = 3500
+local BLOCKT = {}
+for w in ("p div section article header footer main nav aside form table tr ul ol li dl dt dd h1 h2 h3 h4 h5 h6 blockquote pre figure figcaption center address tbody thead tfoot details summary fieldset body html caption hgroup"):gmatch("%S+") do
+	BLOCKT[w] = true
+end
+
+local function numAttr(v) return v and tonumber(v:match("^%s*(%d+)")) or nil end
+
+local function parseHTML(html, base)
+	local title = html:match("<[tT][iI][tT][lL][eE][^>]*>(.-)</[tT][iI][tT][lL][eE]>")
+	if title then
+		title = decode(title):gsub("%s+", " "):match("^%s*(.-)%s*$")
+		if title == "" then title = nil end
+	end
+	html = html:sub(1, 600000)
+	html = html:gsub("<!%-%-.-%-%->", "")
+	for _, tg in ipairs({"head", "script", "style", "svg", "noscript", "select", "textarea", "button", "iframe", "template", "canvas", "object", "audio", "video"}) do
+		html = stripTag(html, tg)
+	end
+
+	local blocks, runs = {}, {}
+	local st = {bold = 0, italic = 0, code = 0, pre = 0, quote = 0, h = 0, href = nil, lists = {}, lastSpace = true}
+	local wc, trunc = 0, false
+
+	local function flush()
+		if st.pre > 0 then
+			local parts = {}
+			for _, r in ipairs(runs) do if r.pre then parts[#parts + 1] = r.pre end end
+			local text = table.concat(parts)
+			if text:find("%S") then blocks[#blocks + 1] = {kind = "pre", text = (text:gsub("^\n+", ""))} end
+		else
+			local real = false
+			for _, r in ipairs(runs) do if r.t and not r.prefix then real = true break end end
+			if real then
+				blocks[#blocks + 1] = {kind = "flow", runs = runs, h = st.h, indent = #st.lists, quote = st.quote > 0}
+			end
+		end
+		runs = {}
+		st.lastSpace = true
+	end
+
+	local function addText(raw)
+		local t = decode(raw)
+		if st.pre > 0 then runs[#runs + 1] = {pre = t} return end
+		t = t:gsub("%s+", " ")
+		if t == "" then return end
+		local lead, trail = t:sub(1, 1) == " ", t:sub(-1) == " "
+		local first = true
+		for w in t:gmatch("%S+") do
+			if wc >= MAXW then trunc = true break end
+			local glue = first and (not lead) and (not st.lastSpace) and #runs > 0
+			first = false
+			local parts = chunkWord(w)
+			for k, part in ipairs(parts) do
+				runs[#runs + 1] = {t = part, b = st.bold > 0 or st.h > 0, i = st.italic > 0, href = st.href,
+					code = st.code > 0, glue = glue or k > 1}
+			end
+			wc += 1
+		end
+		if first then
+			if lead or trail then st.lastSpace = true end
+		else
+			st.lastSpace = trail
+		end
+	end
+
+	local pos, n = 1, 0
+	while true do
+		local a, b, closing, name, attrs = html:find("<(/?)(%a[%w%-]*)([^>]*)>", pos)
+		if not a then addText(html:sub(pos)) break end
+		if a > pos then addText(html:sub(pos, a - 1)) end
+		pos = b + 1
+		name = name:lower()
+		n += 1
+		if n % 300 == 0 then task.wait() end
+		if trunc then break end
+		if closing == "/" then
+			if name == "a" then st.href = nil
+			elseif name == "b" or name == "strong" then st.bold = math.max(0, st.bold - 1)
+			elseif name == "i" or name == "em" or name == "cite" or name == "dfn" or name == "var" then st.italic = math.max(0, st.italic - 1)
+			elseif name == "code" or name == "kbd" or name == "samp" or name == "tt" then st.code = math.max(0, st.code - 1)
+			elseif name == "pre" then flush() st.pre = math.max(0, st.pre - 1)
+			elseif BLOCKT[name] and st.pre == 0 then
+				flush()
+				if name:match("^h%d$") then st.h = 0
+				elseif name == "ul" or name == "ol" then table.remove(st.lists)
+				elseif name == "blockquote" then st.quote = math.max(0, st.quote - 1) end
+			end
+		else
+			if name == "a" then st.href = resolve(base, getAttr(attrs, "href"))
+			elseif name == "b" or name == "strong" then st.bold += 1
+			elseif name == "i" or name == "em" or name == "cite" or name == "dfn" or name == "var" then st.italic += 1
+			elseif name == "code" or name == "kbd" or name == "samp" or name == "tt" then st.code += 1
+			elseif name == "br" then
+				if st.pre > 0 then runs[#runs + 1] = {pre = "\n"}
+				elseif #runs > 0 then runs[#runs + 1] = {br = true} st.lastSpace = true end
+			elseif name == "hr" then flush() blocks[#blocks + 1] = {kind = "hr"}
+			elseif name == "img" then
+				flush()
+				-- prioriza data-src (lazy-load), luego src, luego el último candidato de srcset
+				local raw = getAttr(attrs, "data-src") or getAttr(attrs, "data-lazy-src") or getAttr(attrs, "data-original")
+				if not raw then
+					local s = getAttr(attrs, "src")
+					if s and s ~= "" and not s:find("^data:") then raw = s end
+				end
+				if not raw then
+					local ss = getAttr(attrs, "srcset") or getAttr(attrs, "data-srcset")
+					if ss then
+						local last
+						for part in decode(ss):gmatch("[^,]+") do last = part:match("(%S+)") or last end
+						raw = last
+					end
+				end
+				local src = resolve(base, raw)
+				local alt = getAttr(attrs, "alt")
+				if src then
+					blocks[#blocks + 1] = {kind = "img", src = src, alt = alt and decode(alt) or "", href = st.href,
+						w = numAttr(getAttr(attrs, "width")), h = numAttr(getAttr(attrs, "height"))}
+				end
+			elseif name == "td" or name == "th" then
+				if #runs > 0 and st.pre == 0 then runs[#runs + 1] = {t = "│", dim = true} st.lastSpace = true end
+			elseif name == "li" then
+				flush()
+				local top = st.lists[#st.lists]
+				local bullet = "•"
+				if top then
+					top.n += 1
+					if top.ordered then bullet = top.n .. "." end
+				end
+				runs[#runs + 1] = {t = bullet, dim = true, prefix = true}
+				st.lastSpace = true
+			elseif name:match("^h[1-6]$") then flush() st.h = tonumber(name:sub(2))
+			elseif name == "ul" or name == "ol" then flush() table.insert(st.lists, {ordered = name == "ol", n = 0})
+			elseif name == "blockquote" then flush() st.quote += 1
+			elseif name == "pre" then flush() st.pre += 1
+			elseif BLOCKT[name] and st.pre == 0 then flush() end
+		end
+	end
+	flush()
+	return blocks, title, trunc
+end
+
+----------------------------------------------------------------- bloques auxiliares
+local function words(runs, text, props)
+	for w in tostring(text):gmatch("%S+") do
+		local r = {t = w}
+		for k, v in pairs(props or {}) do r[k] = v end
+		runs[#runs + 1] = r
+	end
+end
+local function textBlock(text, h, props)
+	local runs = {}
+	words(runs, text, props)
+	return {kind = "flow", runs = runs, h = h or 0, indent = 0}
+end
+local function errorBlocks(url, msg)
+	return {
+		textBlock(":(", 1, {dim = true, b = true}),
+		textBlock("No se puede acceder a este sitio", 2, {b = true}),
+		textBlock(hostOf(url) .. " no ha respondido o ha bloqueado la conexión de Roblox.", 0),
+		textBlock("Detalle: " .. cut(msg, 160), 0, {dim = true}),
+		textBlock("Reintentar", 0, {href = url}),
+	}
+end
+
+----------------------------------------------------------------- ventana
+local cam = workspace.CurrentCamera
+local VS = cam and cam.ViewportSize or Vector2.new(800, 400)
+local WW, WH = math.floor(math.min(780, VS.X * 0.94)), math.floor(math.min(460, VS.Y * 0.92))
+
+local win = new("Frame", {Name = "Win", Size = UDim2.fromOffset(WW, WH),
+	Position = UDim2.fromOffset(math.floor((VS.X - WW) / 2), math.floor((VS.Y - WH) / 2)),
+	BackgroundColor3 = C.bar, BorderSizePixel = 0, ClipsDescendants = true}, gui)
+round(win, 10)
+new("UIStroke", {Color = Color3.fromRGB(95, 99, 104), Thickness = 1}, win)
+
+local strip = new("Frame", {Size = UDim2.new(1, 0, 0, 36), BackgroundColor3 = C.strip, BorderSizePixel = 0}, win)
+local toolbar = new("Frame", {Position = UDim2.new(0, 0, 0, 36), Size = UDim2.new(1, 0, 0, 40), BackgroundColor3 = C.bar, BorderSizePixel = 0}, win)
+local bm = new("ScrollingFrame", {Position = UDim2.new(0, 0, 0, 76), Size = UDim2.new(1, 0, 0, 28), BackgroundColor3 = C.bar,
+	BorderSizePixel = 0, ScrollBarThickness = 0, AutomaticCanvasSize = Enum.AutomaticSize.X, CanvasSize = UDim2.new(),
+	ScrollingDirection = Enum.ScrollingDirection.X, Visible = false}, win)
+new("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4),
+	VerticalAlignment = Enum.VerticalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder}, bm)
+pad(bm, 8, 0, 8, 0)
+
+local page = new("ScrollingFrame", {Position = UDim2.new(0, 0, 0, 76), Size = UDim2.new(1, 0, 1, -76), BackgroundColor3 = P().bg,
+	BorderSizePixel = 0, ScrollBarThickness = 5, AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(),
+	ScrollingDirection = Enum.ScrollingDirection.Y}, win)
+new("UIListLayout", {HorizontalAlignment = Enum.HorizontalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder}, page)
+local col = new("Frame", {Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1}, page)
+new("UISizeConstraint", {MaxSize = Vector2.new(900, math.huge)}, col)
+new("UIListLayout", {Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder}, col)
+new("UIPadding", {PaddingLeft = UDim.new(0, 20), PaddingRight = UDim.new(0, 20), PaddingTop = UDim.new(0, 16), PaddingBottom = UDim.new(0, 60)}, col)
+
+local prog = new("Frame", {Position = UDim2.new(0, 0, 0, 74), Size = UDim2.new(0, 0, 0, 2), BackgroundColor3 = C.blue,
+	BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 5}, win)
+
+-- botones de ventana
+local function winBtn(txt, x)
+	local b = new("TextButton", {Position = UDim2.new(1, x, 0, 0), Size = UDim2.new(0, 36, 0, 36), BackgroundColor3 = C.hover,
+		BackgroundTransparency = 1, Text = txt, TextColor3 = C.text, Font = Enum.Font.GothamMedium, TextSize = 14,
+		AutoButtonColor = false, BorderSizePixel = 0}, strip)
+	return b
+end
+local btnMin, btnMax, btnClose = winBtn("—", -108), winBtn("▢", -72), winBtn("✕", -36)
+hoverFx(btnMin, 1, 0.3) hoverFx(btnMax, 1, 0.3)
+btnClose.MouseEnter:Connect(function() btnClose.BackgroundColor3 = C.red btnClose.BackgroundTransparency = 0 end)
+btnClose.MouseLeave:Connect(function() btnClose.BackgroundTransparency = 1 end)
+
+local maxed = false
+makeDraggable(strip, win, function() return not maxed end)
+
+-- barra de herramientas
+local btnBack = iconBtn("‹", 30, toolbar) btnBack.Position = UDim2.new(0, 6, 0, 5) btnBack.TextSize = 24
+local btnFwd = iconBtn("›", 30, toolbar) btnFwd.Position = UDim2.new(0, 38, 0, 5) btnFwd.TextSize = 24
+local btnReload = iconBtn("↻", 30, toolbar) btnReload.Position = UDim2.new(0, 70, 0, 5)
+local omni = new("Frame", {Position = UDim2.new(0, 106, 0, 5), Size = UDim2.new(1, -106 - 42, 0, 30), BackgroundColor3 = C.omni, BorderSizePixel = 0}, toolbar)
+round(omni, 15)
+local lock = new("TextLabel", {Position = UDim2.new(0, 10, 0, 0), Size = UDim2.new(0, 20, 1, 0), BackgroundTransparency = 1,
+	Text = "🔍", TextSize = 12, Font = Enum.Font.Gotham, TextColor3 = C.dim}, omni)
+local omniBox = new("TextBox", {Position = UDim2.new(0, 32, 0, 0), Size = UDim2.new(1, -66, 1, 0), BackgroundTransparency = 1,
+	Text = "", PlaceholderText = "Busca en la web o escribe una URL", PlaceholderColor3 = C.dim, TextColor3 = C.text,
+	Font = Enum.Font.Gotham, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left, ClearTextOnFocus = false, ClipsDescendants = true}, omni)
+local btnStar = new("TextButton", {Position = UDim2.new(1, -30, 0, 0), Size = UDim2.new(0, 28, 1, 0), BackgroundTransparency = 1,
+	Text = "☆", TextSize = 16, Font = Enum.Font.GothamMedium, TextColor3 = C.dim, AutoButtonColor = false}, omni)
+local btnMenu = iconBtn("⋮", 30, toolbar) btnMenu.Position = UDim2.new(1, -36, 0, 5) btnMenu.TextSize = 20
+
+-- agarre para redimensionar
+local grip = new("TextButton", {AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -2, 1, -2), Size = UDim2.new(0, 22, 0, 22),
+	BackgroundTransparency = 1, Text = "◢", TextColor3 = Color3.fromRGB(150, 150, 150), TextSize = 14, Font = Enum.Font.Gotham, ZIndex = 12}, win)
+do
+	local rs, sIn, sSize = false, nil, nil
+	grip.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			rs, sIn, sSize = true, i.Position, win.AbsoluteSize
+			i.Changed:Connect(function() if i.UserInputState == Enum.UserInputState.End then rs = false end end)
+		end
+	end)
+	UIS.InputChanged:Connect(function(i)
+		if rs and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+			local d = i.Position - sIn
+			win.Size = UDim2.fromOffset(math.max(380, sSize.X + d.X), math.max(260, sSize.Y + d.Y))
+		end
+	end)
+end
+
+----------------------------------------------------------------- estado
+local tabs, cur = {}, nil
+local renderId = 0
+local navigate, showTab, renderTabs, updateChrome, newTab, closeTab, switchTab, rebuildBookmarks
+
+local function relayout()
+	local has = #data.bookmarks > 0
+	bm.Visible = has
+	local top = 76 + (has and 28 or 0)
+	page.Position = UDim2.new(0, 0, 0, top)
+	page.Size = UDim2.new(1, 0, 1, -top)
+end
+
+local progTween
+local function setProgress(state)
+	if progTween then progTween:Cancel() end
+	if state == "start" then
+		prog.BackgroundTransparency = 0
+		prog.Size = UDim2.new(0, 0, 0, 2)
+		progTween = TS:Create(prog, TweenInfo.new(5, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {Size = UDim2.new(0.85, 0, 0, 2)})
+	else
+		progTween = TS:Create(prog, TweenInfo.new(0.4), {Size = UDim2.new(1, 0, 0, 2), BackgroundTransparency = 1})
+	end
+	progTween:Play()
+end
+
+local renderTabsPending = false
+local function renderTabsSoon()
+	if renderTabsPending then return end
+	renderTabsPending = true
+	task.delay(0.15, function()
+		renderTabsPending = false
+		if renderTabs then renderTabs() end
+	end)
+end
+
+----------------------------------------------------------------- render de bloques
+local function clearPage()
+	for _, c in ipairs(col:GetChildren()) do
+		if c:IsA("GuiObject") then c:Destroy() end
+	end
+end
+local function sizeFor(h) return ({[1] = 28, [2] = 23, [3] = 19, [4] = 17, [5] = 15, [6] = 14})[h] or 15 end
+
+local function makeFlow(b, order)
+	local pg = P()
+	local flow = new("Frame", {Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = order}, col)
+	new("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Wraps = true, SortOrder = Enum.SortOrder.LayoutOrder,
+		VerticalAlignment = Enum.VerticalAlignment.Bottom}, flow)
+	local topPad = (b.h and b.h > 0 and b.h <= 3) and 8 or 0
+	new("UIPadding", {PaddingLeft = UDim.new(0, (b.indent or 0) * 20 + (b.quote and 12 or 0)), PaddingTop = UDim.new(0, topPad)}, flow)
+	if b.quote then
+		new("Frame", {Position = UDim2.new(0, (b.indent or 0) * 20, 0, 0), Size = UDim2.new(0, 3, 1, 0), BackgroundColor3 = pg.line, BorderSizePixel = 0}, flow).LayoutOrder = -1
+	end
+	local size = sizeFor(b.h)
+	local runs = b.runs
+	for k, r in ipairs(runs) do
+		if r.br then
+			local prev = runs[k - 1]
+			new("Frame", {Size = UDim2.new(1, 0, 0, (prev and prev.br) and 10 or 0), BackgroundTransparency = 1, LayoutOrder = k}, flow)
+		else
+			local nxt = runs[k + 1]
+			local isLink = r.href ~= nil
+			local color = isLink and pg.link or ((r.dim or b.quote) and pg.dim) or pg.text
+			local font = r.code and Enum.Font.Code or ((r.b or r.h) and Enum.Font.GothamBold or Enum.Font.Gotham)
+			local lbl = new(isLink and "TextButton" or "TextLabel", {
+				Text = isLink and ("<u>" .. esc(r.t) .. "</u>") or r.t, RichText = isLink, Font = font, TextSize = size, TextColor3 = color,
+				BackgroundColor3 = pg.code, BackgroundTransparency = r.code and 0 or 1, AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 0, size + 6), TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = k}, flow)
+			new("UIPadding", {PaddingRight = UDim.new(0, (nxt and nxt.glue) and 0 or math.floor(size * 0.3))}, lbl)
+			if isLink then
+				lbl.AutoButtonColor = false
+				lbl.Activated:Connect(function() navigate(cur, r.href) end)
+			end
+		end
+	end
+end
+
+local imagesThisPage = 0
+local function makeImage(b, order)
+	local pg = P()
+	if (b.w and b.w <= 3) or (b.h and b.h <= 3) then return end
+	local maxW, maxH = b.big and 900 or 520, b.big and 600 or 380
+	local ph = 110
+	local box = new("TextButton", {Size = UDim2.new(1, 0, 0, ph), BackgroundColor3 = pg.code, Text = "", AutoButtonColor = false, LayoutOrder = order}, col)
+	round(box, 8)
+	new("UISizeConstraint", {MaxSize = Vector2.new(maxW, ph)}, box)
+	local hint = new("TextLabel", {Size = UDim2.new(1, -16, 1, 0), Position = UDim2.new(0, 8, 0, 0), BackgroundTransparency = 1,
+		Text = "🖼  " .. (b.alt ~= "" and cut(b.alt, 80) or "Cargando imagen…"), TextColor3 = pg.dim, Font = Enum.Font.Gotham, TextSize = 13, TextWrapped = true}, box)
+	local img = new("ImageLabel", {Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, ScaleType = Enum.ScaleType.Fit}, box)
+	if b.href then box.Activated:Connect(function() navigate(cur, b.href) end) end
+	if not canImg then
+		hint.Text = "🖼  " .. (b.alt ~= "" and cut(b.alt, 80) or "Imagen") .. " (tu ejecutor no soporta imágenes)"
+		return
+	end
+	if b.src and imagesThisPage < 40 then
+		imagesThisPage += 1
+		local myRid = renderId
+		getImage(b.src, function(c)
+			if not box.Parent then return end
+			if not c then
+				box.Size = UDim2.new(1, 0, 0, 34)
+				hint.Text = "🖼  " .. (b.alt ~= "" and cut(b.alt, 70) or "Imagen") .. " (no se pudo cargar)"
+				return
+			end
+			img.Image = c.asset
+			hint:Destroy()
+			if sizeBox(box, c, maxW, maxH) then
+				if data.darkPage then
+					box.BackgroundColor3 = Color3.new(1, 1, 1)
+					box.BackgroundTransparency = 0
+				else
+					box.BackgroundTransparency = 1
+				end
+			end
+		end, function() return myRid ~= renderId end)
+	else
+		box.Size = UDim2.new(1, 0, 0, 34)
+	end
+end
+
+local function makePre(b, order)
+	local pg = P()
+	local f = new("Frame", {Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = pg.code, LayoutOrder = order}, col)
+	round(f, 6)
+	pad(f, 10, 8, 10, 8)
+	new("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder}, f)
+	local text, i = b.text, 1
+	while i <= #text do
+		local piece = text:sub(i, i + 7999)
+		i += 8000
+		new("TextLabel", {Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Font = Enum.Font.Code,
+			TextSize = 13, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+			TextColor3 = pg.text, Text = piece, LayoutOrder = i}, f)
+	end
+end
+
+----------------------------------------------------------------- IA (Gemini / Wikipedia) y búsqueda de imágenes
+local aiCache = {}
+local QSTART = {}
+for w in ("qué que cómo como cuál cual cuáles cuales quién quien quiénes quienes cuándo cuando dónde donde cuánto cuanto cuántos cuantos cuántas cuantas por para what why how who when where which is are does do can should definición definicion significado diferencia diferencias"):gmatch("%S+") do
+	QSTART[w] = true
+end
+local function isQuestion(q)
+	q = (q or ""):lower()
+	if q:find("?", 1, true) or q:find("¿", 1, true) then return true end
+	local first = q:match("^%s*([^%s]+)")
+	local n = 0
+	for _ in q:gmatch("%S+") do n += 1 end
+	if first and QSTART[first] and n >= 2 then return true end
+	return n >= 5
+end
+
+local function askGemini(q)
+	local url = "https://generativelanguage.googleapis.com/v1beta/models/" .. GEMINI_MODEL .. ":generateContent?key=" .. data.geminiKey
+	local prompt = "Responde en español de forma clara, directa y breve (máximo 6 frases, sin saludos ni introducciones). " ..
+		"Si ayuda, usa **negrita** para lo importante. Pregunta: " .. q
+	local body = HttpService:JSONEncode({contents = {{parts = {{text = prompt}}}}, generationConfig = {temperature = 0.4}})
+	local code, res = fetch(url, {method = "POST", body = body, headers = {["Content-Type"] = "application/json"}})
+	if not code then return nil, tostring(res) end
+	local ok, j = pcall(function() return HttpService:JSONDecode(res) end)
+	if not ok or type(j) ~= "table" then return nil, "respuesta no válida" end
+	if j.error then return nil, tostring(j.error.message or "error de Gemini") end
+	local c1 = j.candidates and j.candidates[1]
+	local parts = c1 and c1.content and c1.content.parts
+	local text = parts and parts[1] and parts[1].text
+	if type(text) ~= "string" or text == "" then return nil, "Gemini no devolvió texto" end
+	return text
+end
+
+local function askWiki(q)
+	local code, res = fetch("https://es.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=" .. urlencode(q) ..
+		"&gsrlimit=1&prop=extracts&exintro=1&explaintext=1&exsentences=4&format=json&redirects=1")
+	if not code then return nil end
+	local ok, j = pcall(function() return HttpService:JSONDecode(res) end)
+	if not ok or type(j) ~= "table" or not j.query or not j.query.pages then return nil end
+	for _, p in pairs(j.query.pages) do
+		if type(p.extract) == "string" and p.extract ~= "" then return p.extract, p.title end
+	end
+end
+
+local function fmtAI(text)
+	text = esc(text)
+	text = text:gsub("%*%*(.-)%*%*", "<b>%1</b>")
+	text = text:gsub("\n%s*%* ", "\n• "):gsub("^%s*%* ", "• ")
+	text = text:gsub("\n\n+", "\n\n")
+	return text
+end
+
+local function renderAI(st)
+	if st.label and st.label.Parent then
+		if st.state == "loading" then
+			st.label.Text = "Pensando…"
+			st.srcLabel.Text = ""
+		elseif st.state == "done" then
+			st.label.Text = fmtAI(st.text)
+			st.srcLabel.Text = st.src or ""
+		else
+			st.label.Text = "No se pudo generar un resumen."
+			st.srcLabel.Text = cut(st.err or "", 140)
+		end
+	end
+end
+
+local function startAI(tab, q)
+	local key = (data.geminiKey ~= "" and "g|" or "w|") .. q
+	if aiCache[key] then tab.ai = aiCache[key] return end
+	local st = {state = "loading"}
+	tab.ai = st
+	task.spawn(function()
+		local text, err, src
+		if data.geminiKey ~= "" then
+			text, err = askGemini(q)
+			if text then src = "Generado con Gemini · puede contener errores" end
+		end
+		if not text then
+			local wt, title = askWiki(q)
+			if wt then
+				text = wt
+				src = (err and ("Gemini falló (" .. cut(err, 60) .. ") · ") or "") ..
+					"Resumen de Wikipedia: " .. tostring(title) ..
+					((data.geminiKey == "") and " · Pon tu clave en ⋮ > Clave de Gemini para respuestas de IA" or "")
+			end
+		end
+		if text then
+			st.state, st.text, st.src = "done", text, src
+			aiCache[key] = st
+		else
+			st.state, st.err = "error", err or "No hay resultados."
+		end
+		renderAI(st)
+	end)
+end
+
+local function searchImages(q)
+	local list = {}
+	local function parse(body)
+		for m in body:gmatch('%sm="({[^"]*})"') do
+			local ok, j = pcall(function() return HttpService:JSONDecode(decode(m)) end)
+			if ok and type(j) == "table" and j.turl then
+				list[#list + 1] = {thumb = j.turl, full = j.murl, page = j.purl}
+				if #list >= 40 then return end
+			end
+		end
+	end
+	local eq = urlencode(q)
+	local urls = {
+		"https://www.bing.com/images/async?q=" .. eq .. "&first=1&count=40&adlt=strict&mmasync=1",
+		"https://www.bing.com/images/search?q=" .. eq .. "&form=HDRSC2&adlt=strict",
+	}
+	for _, u in ipairs(urls) do
+		local code, body = fetch(u, {headers = {["User-Agent"] = DESK}})
+		if code and type(body) == "string" then parse(body) end
+		if #list > 0 then break end
+	end
+	return list
+end
+
+local function makeImageGrid(tab, rid)
+	local pg = P()
+	local list = tab.images
+	if #list == 0 then
+		if tab.query ~= "" then makeFlow(textBlock("No se encontraron imágenes.", 0, {dim = true}), 1) end
+		return
+	end
+	local grid = new("Frame", {Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = 1}, col)
+	new("UIGridLayout", {CellSize = UDim2.fromOffset(132, 132), CellPadding = UDim2.fromOffset(8, 8), SortOrder = Enum.SortOrder.LayoutOrder}, grid)
+	for i, it in ipairs(list) do
+		local cell = new("TextButton", {BackgroundColor3 = pg.code, Text = "", AutoButtonColor = false, LayoutOrder = i, ClipsDescendants = true}, grid)
+		round(cell, 8)
+		local img = new("ImageLabel", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ScaleType = Enum.ScaleType.Crop, ImageTransparency = 1}, cell)
+		round(img, 8)
+		new("TextLabel", {AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, 0), Size = UDim2.new(1, 0, 0, 18),
+			BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.4, BorderSizePixel = 0, Text = cut(hostOf(it.page or ""), 22),
+			TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.Gotham, TextSize = 10, ZIndex = 3}, cell)
+		getImage(it.thumb, function(c)
+			if c and img.Parent then img.Image = c.asset img.ImageTransparency = 0 end
+		end, function() return rid ~= renderId end)
+		cell.Activated:Connect(function()
+			navigate(cur, "about:image?u=" .. urlencode(it.full or it.thumb) .. "&p=" .. urlencode(it.page or ""))
+		end)
+	end
+end
+
+local function makeSearchHeader(tab)
+	local pg = P()
+	local hdr = new("Frame", {Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = 0}, col)
+	new("UIListLayout", {Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder}, hdr)
+
+	local sb = new("Frame", {Size = UDim2.new(1, 0, 0, 38), BackgroundColor3 = pg.code, LayoutOrder = 1}, hdr)
+	round(sb, 19)
+	new("UIStroke", {Color = pg.line, Thickness = 1}, sb)
+	new("TextLabel", {Position = UDim2.new(0, 12, 0, 0), Size = UDim2.new(0, 20, 1, 0), BackgroundTransparency = 1, Text = "🔍", TextSize = 13,
+		TextColor3 = pg.dim, Font = Enum.Font.Gotham}, sb)
+	local box = new("TextBox", {Position = UDim2.new(0, 38, 0, 0), Size = UDim2.new(1, -50, 1, 0), BackgroundTransparency = 1, Text = tab.query or "",
+		PlaceholderText = "Buscar", PlaceholderColor3 = pg.dim, TextColor3 = pg.text, Font = Enum.Font.Gotham, TextSize = 14,
+		TextXAlignment = Enum.TextXAlignment.Left, ClearTextOnFocus = false, ClipsDescendants = true}, sb)
+	box.FocusLost:Connect(function(enter)
+		if not enter then return end
+		local t = box.Text
+		if tab.mode == "images" then
+			navigate(cur, "about:images?q=" .. urlencode(t))
+		else
+			local u = toURL(t)
+			if u then navigate(cur, u) end
+		end
+	end)
+
+	local row = new("Frame", {Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1, LayoutOrder = 2}, hdr)
+	new("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder}, row)
+	local function pill(text, active, order, fn)
+		local b = new("TextButton", {AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.new(0, 0, 0, 28),
+			BackgroundColor3 = active and pg.link or pg.code, Text = text,
+			TextColor3 = active and (data.darkPage and Color3.fromRGB(32, 33, 36) or Color3.new(1, 1, 1)) or pg.text,
+			Font = Enum.Font.GothamMedium, TextSize = 13, AutoButtonColor = false, LayoutOrder = order}, row)
+		round(b, 14)
+		pad(b, 14, 0, 14, 0)
+		b.Activated:Connect(fn)
+	end
+	pill("Todo", tab.mode == "web", 1, function()
+		navigate(cur, "https://html.duckduckgo.com/html/?q=" .. urlencode(tab.query or ""))
+	end)
+	pill("🖼 Imágenes", tab.mode == "images", 2, function()
+		navigate(cur, "about:images?q=" .. urlencode(tab.query or ""))
+	end)
+
+	if tab.mode == "web" and tab.ai then
+		local card = new("Frame", {Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = pg.code, LayoutOrder = 3}, hdr)
+		round(card, 14)
+		new("UIStroke", {Color = pg.line, Thickness = 1}, card)
+		pad(card, 14, 12, 14, 12)
+		new("UIListLayout", {Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder}, card)
+		new("TextLabel", {Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1, RichText = true, Font = Enum.Font.GothamBold, TextSize = 14,
+			TextColor3 = pg.text, Text = '<font color="rgb(66,133,244)">✨</font> Resumen de IA', TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 1}, card)
+		local body = new("TextLabel", {Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, RichText = true,
+			TextWrapped = true, Font = Enum.Font.Gotham, TextSize = 14, TextColor3 = pg.text, TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Top, Text = "", LayoutOrder = 2}, card)
+		local srcl = new("TextLabel", {Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, TextWrapped = true,
+			Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = pg.dim, TextXAlignment = Enum.TextXAlignment.Left, Text = "", LayoutOrder = 3}, card)
+		tab.ai.label, tab.ai.srcLabel = body, srcl
+		renderAI(tab.ai)
+	end
+end
+
+----------------------------------------------------------------- pestaña nueva (logo + atajos con favicons)
+local SHORTCUTS = {
+	{"Wikipedia", "https://es.wikipedia.org"}, {"DuckDuckGo", "https://html.duckduckgo.com/html/"},
+	{"Example", "https://example.com"}, {"Hacker News", "https://news.ycombinator.com"}, {"CNN Lite", "https://lite.cnn.com"},
+}
+local function buildNewTab()
+	local pg = P()
+	local wrap = new("Frame", {Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = 1}, col)
+	new("UIListLayout", {Padding = UDim.new(0, 18), HorizontalAlignment = Enum.HorizontalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder}, wrap)
+	pad(wrap, 0, 14, 0, 0)
+
+	-- logo (tu PNG de GitHub)
+	local logoBox = new("Frame", {Size = UDim2.new(1, 0, 0, 70), BackgroundTransparency = 1, LayoutOrder = 1}, wrap)
+	new("UISizeConstraint", {MaxSize = Vector2.new(272, 100)}, logoBox)
+	local logoTxt = new("TextLabel", {Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, RichText = true, Font = Enum.Font.GothamBold, TextSize = 34,
+		TextColor3 = pg.text, Text = '<font color="rgb(217,119,87)">Claude</font> Browser'}, logoBox)
+	local logoImg = new("ImageLabel", {Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, ScaleType = Enum.ScaleType.Fit}, logoBox)
+	getImage(LOGO_URL, function(c)
+		if c and logoImg.Parent then
+			logoImg.Image = c.asset
+			logoTxt:Destroy()
+			sizeBox(logoBox, c, 272, 100)
+		end
+	end)
+
+	local sb = new("Frame", {Size = UDim2.new(0.92, 0, 0, 42), BackgroundColor3 = pg.code, LayoutOrder = 2}, wrap)
+	round(sb, 21)
+	new("UIStroke", {Color = pg.line, Thickness = 1}, sb)
+	new("UISizeConstraint", {MaxSize = Vector2.new(540, 42)}, sb)
+	new("TextLabel", {Position = UDim2.new(0, 14, 0, 0), Size = UDim2.new(0, 22, 1, 0), BackgroundTransparency = 1, Text = "🔍", TextSize = 14,
+		TextColor3 = pg.dim, Font = Enum.Font.Gotham}, sb)
+	local box = new("TextBox", {Position = UDim2.new(0, 42, 0, 0), Size = UDim2.new(1, -56, 1, 0), BackgroundTransparency = 1, Text = "",
+		PlaceholderText = "Busca en la web o escribe una URL", PlaceholderColor3 = pg.dim, TextColor3 = pg.text, Font = Enum.Font.Gotham,
+		TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left, ClearTextOnFocus = false}, sb)
+	box.FocusLost:Connect(function(enter)
+		if enter then local u = toURL(box.Text) if u then navigate(cur, u) end end
+	end)
+
+	local btnRow = new("Frame", {Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, LayoutOrder = 3}, wrap)
+	new("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, HorizontalAlignment = Enum.HorizontalAlignment.Center,
+		Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder}, btnRow)
+	local function rb(text, order, fn)
+		local b = new("TextButton", {AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.new(0, 0, 0, 30), BackgroundColor3 = pg.code, Text = text,
+			TextColor3 = pg.text, Font = Enum.Font.Gotham, TextSize = 13, AutoButtonColor = false, LayoutOrder = order}, btnRow)
+		round(b, 6)
+		pad(b, 14, 0, 14, 0)
+		hoverFx(b, 0, 0.3, pg.line)
+		b.Activated:Connect(fn)
+	end
+	rb("Buscar en la web", 1, function() local u = toURL(box.Text) if u then navigate(cur, u) end end)
+	rb("🖼 Buscar imágenes", 2, function()
+		if box.Text:match("%S") then navigate(cur, "about:images?q=" .. urlencode(box.Text)) else navigate(cur, "about:images?q=") end
+	end)
+
+	local tiles = new("Frame", {Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = 4}, wrap)
+	new("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Wraps = true, HorizontalAlignment = Enum.HorizontalAlignment.Center,
+		Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder}, tiles)
+	local list = {}
+	for _, s in ipairs(SHORTCUTS) do list[#list + 1] = {t = s[1], u = s[2]} end
+	for _, b in ipairs(data.bookmarks) do
+		local dup = false
+		for _, s in ipairs(list) do if s.u == b.u then dup = true end end
+		if not dup and #list < 12 then list[#list + 1] = {t = b.t or hostOf(b.u), u = b.u} end
+	end
+	for i, s in ipairs(list) do
+		local host = hostOf(s.u)
+		local tile = new("TextButton", {Size = UDim2.new(0, 92, 0, 92), BackgroundColor3 = pg.code, BackgroundTransparency = 1, Text = "",
+			AutoButtonColor = false, LayoutOrder = i}, tiles)
+		round(tile, 10)
+		hoverFx(tile, 1, 0.3, pg.code)
+		local circle = new("Frame", {Position = UDim2.new(0.5, -22, 0, 8), Size = UDim2.new(0, 44, 0, 44), BackgroundColor3 = hue(host)}, tile)
+		round(circle, 22)
+		local letter = new("TextLabel", {Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Text = host:sub(1, 1):upper(), TextColor3 = Color3.new(1, 1, 1),
+			Font = Enum.Font.GothamBold, TextSize = 20}, circle)
+		getFavicon(host, function(asset)
+			if asset and circle.Parent then
+				circle.BackgroundColor3 = Color3.new(1, 1, 1)
+				letter:Destroy()
+				new("ImageLabel", {AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 0), Size = UDim2.new(0, 28, 0, 28),
+					BackgroundTransparency = 1, Image = asset}, circle)
+			end
+		end)
+		new("TextLabel", {Position = UDim2.new(0, 4, 0, 58), Size = UDim2.new(1, -8, 0, 28), BackgroundTransparency = 1, Text = cut(s.t, 16),
+			TextColor3 = pg.text, Font = Enum.Font.Gotham, TextSize = 12, TextTruncate = Enum.TextTruncate.AtEnd}, tile)
+		tile.Activated:Connect(function() navigate(cur, s.u) end)
+	end
+end
+
+local function renderBlocks(blocks, rid, truncated)
+	local count = 0
+	imagesThisPage = 0
+	for i, b in ipairs(blocks) do
+		if rid ~= renderId then return end
+		local order = i + 1
+		if b.kind == "flow" then makeFlow(b, order); count += #b.runs
+		elseif b.kind == "pre" then makePre(b, order); count += 20
+		elseif b.kind == "hr" then
+			new("Frame", {Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = P().line, BorderSizePixel = 0, LayoutOrder = order}, col)
+		elseif b.kind == "img" then makeImage(b, order); count += 5 end
+		if count > 220 then count = 0 task.wait() end
+	end
+	if truncated and rid == renderId then
+		local nb = textBlock("— Página recortada para mantener el navegador fluido —", 0, {dim = true})
+		makeFlow(nb, #blocks + 2)
+	end
+end
+
+function showTab(tab)
+	renderId += 1
+	local rid = renderId
+	clearPage()
+	page.BackgroundColor3 = P().bg
+	page.CanvasPosition = Vector2.zero
+	if tab.kind == "newtab" then buildNewTab() return end
+	if tab.query then makeSearchHeader(tab) end
+	if tab.kind == "images" then
+		if tab.images then makeImageGrid(tab, rid)
+		else makeFlow(textBlock("Buscando imágenes…", 0, {dim = true}), 1) end
+		return
+	end
+	if not tab.blocks then
+		makeFlow(textBlock("Cargando…", 0, {dim = true}), 1)
+		return
+	end
+	imagesThisPage = 0
+	task.spawn(renderBlocks, tab.blocks, rid, tab.truncated)
+end
+
+----------------------------------------------------------------- pestañas y barra
+function updateChrome()
+	if not cur then return end
+	if not omniBox:IsFocused() then
+		omniBox.Text = (cur.kind == "newtab") and "" or (cur.query or cur.url or "")
+	end
+	if cur.query then lock.Text = "🔍"
+	else lock.Text = (cur.url or ""):match("^https://") and "🔒" or ((cur.url or ""):match("^http://") and "⚠" or "🔍") end
+	local marked = false
+	for _, b in ipairs(data.bookmarks) do if b.u == cur.url then marked = true end end
+	btnStar.Text = marked and "★" or "☆"
+	btnStar.TextColor3 = marked and C.blue or C.dim
+	btnBack.TextTransparency = (cur.hi > 1) and 0 or 0.65
+	btnFwd.TextTransparency = (cur.hi < #cur.hist) and 0 or 0.65
+end
+
+function renderTabs()
+	for _, c in ipairs(strip:GetChildren()) do
+		if c:GetAttribute("tab") then c:Destroy() end
+	end
+	local avail = win.AbsoluteSize.X - 8 - 108 - 40
+	local n = math.max(1, #tabs)
+	local tw = math.clamp(math.floor(avail / n), 64, 200)
+	local x = 8
+	for _, t in ipairs(tabs) do
+		local active = (t == cur)
+		local b = new("TextButton", {Position = UDim2.new(0, x, 0, 6), Size = UDim2.new(0, tw, 0, 30), BackgroundColor3 = active and C.bar or C.hover,
+			BackgroundTransparency = active and 0 or 1, Text = "", AutoButtonColor = false, BorderSizePixel = 0}, strip)
+		b:SetAttribute("tab", true)
+		round(b, 8)
+		if active then new("Frame", {Position = UDim2.new(0, 0, 1, -8), Size = UDim2.new(1, 0, 0, 8), BackgroundColor3 = C.bar, BorderSizePixel = 0}, b)
+		else
+			b.MouseEnter:Connect(function() b.BackgroundTransparency = 0.6 end)
+			b.MouseLeave:Connect(function() b.BackgroundTransparency = 1 end)
+		end
+		local isWeb = (t.url or ""):match("^https?://") ~= nil
+		local host = isWeb and hostOf(t.url) or ""
+		local fav = new("Frame", {Position = UDim2.new(0, 9, 0.5, -8), Size = UDim2.new(0, 16, 0, 16),
+			BackgroundColor3 = (t.kind == "newtab") and C.dim or hue(host ~= "" and host or "x"), BorderSizePixel = 0}, b)
+		round(fav, 8)
+		local favAsset = (isWeb and not t.loading) and favCache[host] or nil
+		if favAsset then
+			fav.BackgroundColor3 = Color3.new(1, 1, 1)
+			new("ImageLabel", {Size = UDim2.new(1, -2, 1, -2), Position = UDim2.new(0, 1, 0, 1), BackgroundTransparency = 1, Image = favAsset}, fav)
+		else
+			local letter
+			if t.kind == "newtab" then letter = "+"
+			elseif t.loading then letter = "…"
+			elseif t.kind == "images" then letter = "🖼"
+			elseif isWeb then letter = host:sub(1, 1):upper()
+			else letter = "•" end
+			new("TextLabel", {Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 10,
+				TextColor3 = Color3.new(1, 1, 1), Text = letter}, fav)
+			if isWeb and not t.loading then getFavicon(host, function() renderTabsSoon() end) end
+		end
+		new("TextLabel", {Position = UDim2.new(0, 31, 0, 0), Size = UDim2.new(1, -31 - 26, 1, 0), BackgroundTransparency = 1, Text = t.loading and "Cargando…" or (t.title or "Nueva pestaña"),
+			TextColor3 = active and C.text or C.dim, Font = Enum.Font.Gotham, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd}, b)
+		local x2 = new("TextButton", {Position = UDim2.new(1, -24, 0.5, -9), Size = UDim2.new(0, 18, 0, 18), BackgroundColor3 = C.hover, BackgroundTransparency = 1,
+			Text = "✕", TextColor3 = C.dim, TextSize = 11, Font = Enum.Font.GothamMedium, AutoButtonColor = false}, b)
+		round(x2, 9)
+		hoverFx(x2, 1, 0.2)
+		x2.Activated:Connect(function() closeTab(t) end)
+		b.Activated:Connect(function() switchTab(t) end)
+		x += tw + 2
+	end
+	local plus = iconBtn("+", 26, strip)
+	plus:SetAttribute("tab", true)
+	plus.Position = UDim2.new(0, x + 4, 0, 8)
+	plus.TextSize = 20
+	plus.Activated:Connect(function() newTab() end)
+end
+
+function switchTab(t)
+	cur = t
+	renderTabs()
+	updateChrome()
+	showTab(t)
+end
+
+function newTab(url)
+	if #tabs >= 8 then return end
+	local t = {title = "Nueva pestaña", url = "about:newtab", kind = "newtab", hist = {}, hi = 0, token = 0}
+	table.insert(tabs, t)
+	cur = t
+	renderTabs()
+	navigate(t, url or "about:newtab")
+end
+
+function closeTab(t)
+	local idx = table.find(tabs, t)
+	if not idx then return end
+	t.token += 1
+	table.remove(tabs, idx)
+	if #tabs == 0 then newTab() return end
+	if cur == t then cur = tabs[math.min(idx, #tabs)] switchTab(cur) else renderTabs() end
+end
+
+----------------------------------------------------------------- navegación
+local function addHistory(title, url)
+	if data.history[1] and data.history[1].u == url then data.history[1].t = title return end
+	table.insert(data.history, 1, {t = title, u = url})
+	while #data.history > 150 do table.remove(data.history) end
+	save()
+end
+
+local function finishLoad(tab, kind, blocks, title, truncated, url)
+	tab.blocks, tab.kind, tab.title, tab.loading, tab.truncated = blocks, kind, title, false, truncated
+	if kind == "page" then addHistory(title, url) end
+	renderTabs()
+	if tab == cur then
+		updateChrome()
+		showTab(tab)
+		setProgress("done")
+	end
+end
+
+function navigate(tab, url, opts)
+	if not tab then return end
+	tab.token += 1
+	local my = tab.token
+	if not (opts and opts.noPush) then
+		for i = #tab.hist, tab.hi + 1, -1 do tab.hist[i] = nil end
+		table.insert(tab.hist, url)
+		tab.hi = #tab.hist
+	end
+	tab.url = url
+	tab.blocks, tab.query, tab.mode, tab.ai, tab.images = nil, nil, nil, nil, nil
+
+	if url == "about:newtab" then
+		tab.kind, tab.title, tab.loading = "newtab", "Nueva pestaña", false
+		renderTabs() if tab == cur then updateChrome() showTab(tab) end
+		return
+	end
+	if url == "about:clearhistory" then
+		data.history = {} save()
+		tab.hist[#tab.hist] = nil tab.hi = #tab.hist
+		return navigate(tab, "about:history")
+	end
+	if url == "about:history" then
+		local blocks = {textBlock("Historial", 1), textBlock("Borrar historial", 0, {href = "about:clearhistory"})}
+		if #data.history == 0 then blocks[#blocks + 1] = textBlock("Todavía no has visitado ninguna página.", 0, {dim = true}) end
+		for _, h in ipairs(data.history) do
+			local runs = {}
+			words(runs, cut(h.t or h.u, 70), {href = h.u})
+			words(runs, hostOf(h.u), {dim = true})
+			blocks[#blocks + 1] = {kind = "flow", runs = runs, h = 0, indent = 0}
+		end
+		tab.kind, tab.title, tab.loading = "page", "Historial", false
+		finishLoad(tab, "history", blocks, "Historial", false, url)
+		tab.kind = "history"
+		return
+	end
+
+	-- visor de imagen grande
+	local iu, ip = url:match("^about:image%?u=([^&]*)&p=(.*)$")
+	if iu then
+		local blocks = {{kind = "img", src = urldecode(iu), alt = "Imagen", big = true}}
+		local pageUrl = urldecode(ip)
+		if pageUrl ~= "" then blocks[#blocks + 1] = textBlock("Abrir página de origen (" .. hostOf(pageUrl) .. ")", 0, {href = pageUrl}) end
+		blocks[#blocks + 1] = textBlock("Volver a los resultados", 0, {href = "about:back"})
+		tab.kind, tab.loading = "page", false
+		finishLoad(tab, "page", blocks, "Imagen", false, url)
+		return
+	end
+	if url == "about:back" then
+		tab.hist[#tab.hist] = nil tab.hi = #tab.hist
+		if tab.hi > 1 then
+			tab.hi -= 1
+			return navigate(tab, tab.hist[tab.hi], {noPush = true})
+		end
+		return navigate(tab, "about:newtab")
+	end
+
+	-- búsqueda de imágenes
+	local iq = url:match("^about:images%?q=(.*)$")
+	if iq then
+		tab.query, tab.mode = urldecode(iq), "images"
+		tab.kind, tab.title = "images", (tab.query ~= "" and ("Imágenes: " .. cut(tab.query, 18)) or "Imágenes")
+		if tab.query == "" then
+			tab.images, tab.loading = {}, false
+			renderTabs() if tab == cur then updateChrome() showTab(tab) end
+			return
+		end
+		tab.loading = true
+		renderTabs()
+		if tab == cur then updateChrome() showTab(tab) setProgress("start") end
+		task.spawn(function()
+			local list = searchImages(tab.query)
+			if tab.token ~= my then return end
+			tab.images, tab.loading = list, false
+			renderTabs()
+			if tab == cur then showTab(tab) setProgress("done") end
+		end)
+		return
+	end
+
+	-- búsqueda web (con resumen de IA si es pregunta)
+	local wq = url:match("^https://html%.duckduckgo%.com/html/%?q=([^&]+)$")
+	if wq then
+		tab.query, tab.mode = urldecode(wq), "web"
+		if isQuestion(tab.query) then startAI(tab, tab.query) end
+	end
+
+	tab.kind = "page"
+	tab.loading = true
+	renderTabs()
+	if tab == cur then updateChrome() setProgress("start") end
+
+	task.spawn(function()
+		local viewSrc = url:match("^view%-source:(.+)$")
+		local real = viewSrc or url
+		local code, body = fetch(real)
+		if tab.token ~= my then return end
+		if not code then
+			return finishLoad(tab, "page", errorBlocks(real, body), "No se puede acceder", false, url)
+		end
+		if viewSrc then
+			return finishLoad(tab, "source", {textBlock("Código fuente de " .. cut(viewSrc, 70), 3, {b = true}), {kind = "pre", text = body:sub(1, 200000)}},
+				"Fuente: " .. hostOf(viewSrc), #body > 200000, url)
+		end
+		local head = body:sub(1, 3000):lower()
+		local isHtml = head:find("<html") or head:find("<!doctype") or head:find("<body") or head:find("<div") or head:find("<p[%s>]") or head:find("<h1")
+		if not isHtml then
+			-- imagen directa: la muestra en vez de texto basura
+			if body:sub(1, 4) == "\137PNG" or body:sub(1, 2) == "\255\216" then
+				return finishLoad(tab, "page", {{kind = "img", src = real, alt = "Imagen", big = true}}, hostOf(real), false, url)
+			end
+			return finishLoad(tab, "page", {{kind = "pre", text = body:sub(1, 120000)}}, hostOf(real), #body > 120000, url)
+		end
+		local ok, blocks, title, trunc = pcall(parseHTML, body, real)
+		if tab.token ~= my then return end
+		if not ok then
+			return finishLoad(tab, "page", errorBlocks(real, blocks), "Error", false, url)
+		end
+		if #blocks == 0 then
+			blocks = {textBlock("Esta página no tiene contenido que se pueda mostrar sin JavaScript.", 0, {dim = true}),
+				textBlock("Ver código fuente", 0, {href = "view-source:" .. real})}
+		end
+		finishLoad(tab, "page", blocks, title or hostOf(real), trunc, url)
+	end)
+end
+
+----------------------------------------------------------------- favoritos
+function rebuildBookmarks()
+	for _, c in ipairs(bm:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
+	for i, b in ipairs(data.bookmarks) do
+		local chip = new("TextButton", {Text = cut(b.t or b.u, 18), AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.new(0, 0, 0, 22),
+			LayoutOrder = i, BackgroundColor3 = C.hover, BackgroundTransparency = 1, TextColor3 = C.text, Font = Enum.Font.Gotham,
+			TextSize = 12, AutoButtonColor = false}, bm)
+		round(chip, 11)
+		pad(chip, 9, 0, 9, 0)
+		hoverFx(chip, 1, 0.3)
+		chip.Activated:Connect(function() navigate(cur, b.u) end)
+	end
+	relayout()
+end
+
+btnStar.Activated:Connect(function()
+	if not cur or cur.kind ~= "page" then return end
+	for i, b in ipairs(data.bookmarks) do
+		if b.u == cur.url then table.remove(data.bookmarks, i) save() rebuildBookmarks() updateChrome() return end
+	end
+	table.insert(data.bookmarks, {t = cur.title, u = cur.url})
+	save() rebuildBookmarks() updateChrome()
+end)
+
+----------------------------------------------------------------- diálogo: clave de Gemini
+local kdlg = new("Frame", {Size = UDim2.new(1, 0, 1, 0), BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.45, Visible = false, ZIndex = 40}, win)
+local kcard = new("Frame", {AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 0), Size = UDim2.new(0, 330, 0, 170),
+	BackgroundColor3 = C.bar, ZIndex = 41}, kdlg)
+round(kcard, 12)
+new("TextLabel", {Position = UDim2.new(0, 16, 0, 10), Size = UDim2.new(1, -32, 0, 52), BackgroundTransparency = 1, TextWrapped = true,
+	Text = "Clave de API de Gemini (gratis en aistudio.google.com/apikey).\nSe guarda solo en tu archivo ClaudeBrowser.json.",
+	TextColor3 = C.text, Font = Enum.Font.Gotham, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 42}, kcard)
+local kbox = new("TextBox", {Position = UDim2.new(0, 16, 0, 68), Size = UDim2.new(1, -32, 0, 32), BackgroundColor3 = C.omni, Text = "",
+	PlaceholderText = "Pega aquí tu clave (AIza…)", PlaceholderColor3 = C.dim, TextColor3 = C.text, Font = Enum.Font.Gotham, TextSize = 12,
+	ClearTextOnFocus = false, ClipsDescendants = true, ZIndex = 42}, kcard)
+round(kbox, 8)
+local function kBtn(txt, x, bg, fg)
+	local b = new("TextButton", {Position = UDim2.new(0, x, 1, -46), Size = UDim2.new(0, 140, 0, 30), BackgroundColor3 = bg, Text = txt, TextColor3 = fg,
+		Font = Enum.Font.GothamMedium, TextSize = 13, AutoButtonColor = false, ZIndex = 42}, kcard)
+	round(b, 15)
+	return b
+end
+local kCancel = kBtn("Cancelar", 16, C.hover, C.text)
+local kSave = kBtn("Guardar", 174, C.blue, Color3.fromRGB(32, 33, 36))
+kCancel.Activated:Connect(function() kdlg.Visible = false end)
+kSave.Activated:Connect(function()
+	data.geminiKey = (kbox.Text or ""):gsub("%s", "")
+	save()
+	aiCache = {}
+	kdlg.Visible = false
+	if cur and cur.mode == "web" and cur.url then navigate(cur, cur.url, {noPush = true}) end
+end)
+
+----------------------------------------------------------------- menú ⋮
+local menu = new("Frame", {Position = UDim2.new(1, -214, 0, 72), Size = UDim2.new(0, 204, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+	BackgroundColor3 = C.bar, Visible = false, ZIndex = 20}, win)
+round(menu, 8)
+new("UIStroke", {Color = Color3.fromRGB(95, 99, 104)}, menu)
+new("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder}, menu)
+pad(menu, 4, 4, 4, 4)
+local darkItem
+local function menuItem(label, order, fn)
+	local b = new("TextButton", {Size = UDim2.new(1, 0, 0, 32), BackgroundColor3 = C.hover, BackgroundTransparency = 1, Text = "  " .. label,
+		TextColor3 = C.text, Font = Enum.Font.Gotham, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left, AutoButtonColor = false,
+		LayoutOrder = order, ZIndex = 21}, menu)
+	round(b, 6)
+	hoverFx(b, 1, 0.3)
+	b.Activated:Connect(function() menu.Visible = false fn(b) end)
+	return b
+end
+menuItem("Nueva pestaña", 1, function() newTab() end)
+menuItem("🖼 Buscar imágenes", 2, function() newTab("about:images?q=") end)
+menuItem("Historial", 3, function() newTab("about:history") end)
+menuItem("Ver código fuente", 4, function()
+	if cur and cur.kind == "page" and (cur.url or ""):match("^https?://") then newTab("view-source:" .. cur.url) end
+end)
+darkItem = menuItem("", 5, function()
+	data.darkPage = not data.darkPage
+	save()
+	if cur then showTab(cur) end
+end)
+menuItem("✨ Clave de Gemini (IA)", 6, function()
+	kbox.Text = ""
+	kdlg.Visible = true
+end)
+menuItem("Borrar favoritos", 7, function() data.bookmarks = {} save() rebuildBookmarks() updateChrome() end)
+btnMenu.Activated:Connect(function()
+	darkItem.Text = data.darkPage and "  Página en modo claro" or "  Página en modo oscuro"
+	menu.Visible = not menu.Visible
+end)
+page.InputBegan:Connect(function(i)
+	if menu.Visible and (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) then menu.Visible = false end
+end)
+
+----------------------------------------------------------------- botones de navegación
+btnBack.Activated:Connect(function()
+	if cur and cur.hi > 1 then cur.hi -= 1 navigate(cur, cur.hist[cur.hi], {noPush = true}) end
+end)
+btnFwd.Activated:Connect(function()
+	if cur and cur.hi < #cur.hist then cur.hi += 1 navigate(cur, cur.hist[cur.hi], {noPush = true}) end
+end)
+btnReload.Activated:Connect(function()
+	if cur and cur.url then navigate(cur, cur.url, {noPush = true}) end
+end)
+omniBox.FocusLost:Connect(function(enter)
+	if enter then
+		local u = toURL(omniBox.Text)
+		if u then navigate(cur, u) else updateChrome() end
+	else
+		updateChrome()
+	end
+end)
+
+----------------------------------------------------------------- minimizar / maximizar / cerrar
+local bubble = new("TextButton", {Position = UDim2.fromOffset(20, 110), Size = UDim2.fromOffset(46, 46), BackgroundColor3 = C.orange, Text = "C",
+	TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold, TextSize = 22, Visible = false, AutoButtonColor = false}, gui)
+round(bubble, 23)
+new("UIStroke", {Color = Color3.new(1, 1, 1), Transparency = 0.7, Thickness = 1.5}, bubble)
+local bubbleDrag = makeDraggable(bubble, bubble)
+bubble.Activated:Connect(function()
+	if bubbleDrag.moved then return end
+	bubble.Visible = false
+	win.Visible = true
+end)
+btnMin.Activated:Connect(function() win.Visible = false bubble.Visible = true end)
+
+local prevPos, prevSize
+btnMax.Activated:Connect(function()
+	if not maxed then
+		prevPos, prevSize = win.Position, win.Size
+		win.Position, win.Size = UDim2.fromOffset(0, 0), UDim2.new(1, 0, 1, 0)
+		maxed = true
+	else
+		win.Position, win.Size = prevPos, prevSize
+		maxed = false
+	end
+	grip.Visible = not maxed
+end)
+
+local dlg = new("Frame", {Size = UDim2.new(1, 0, 1, 0), BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.45, Visible = false, ZIndex = 40}, win)
+local card = new("Frame", {AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 0), Size = UDim2.new(0, 270, 0, 112),
+	BackgroundColor3 = C.bar, ZIndex = 41}, dlg)
+round(card, 12)
+new("TextLabel", {Position = UDim2.new(0, 16, 0, 12), Size = UDim2.new(1, -32, 0, 44), BackgroundTransparency = 1, Text = "¿Cerrar Claude Browser?\nSe perderán las pestañas abiertas.",
+	TextColor3 = C.text, Font = Enum.Font.Gotham, TextSize = 13, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 42}, card)
+local function dlgBtn(txt, x, bg, fg)
+	local b = new("TextButton", {Position = UDim2.new(0, x, 1, -42), Size = UDim2.new(0, 112, 0, 30), BackgroundColor3 = bg, Text = txt, TextColor3 = fg,
+		Font = Enum.Font.GothamMedium, TextSize = 13, AutoButtonColor = false, ZIndex = 42}, card)
+	round(b, 15)
+	return b
+end
+local dCancel = dlgBtn("Cancelar", 16, C.hover, C.text)
+local dOk = dlgBtn("Cerrar", 142, C.red, Color3.new(1, 1, 1))
+btnClose.Activated:Connect(function() dlg.Visible = true end)
+dCancel.Activated:Connect(function() dlg.Visible = false end)
+dOk.Activated:Connect(function() gui:Destroy() end)
+
+----------------------------------------------------------------- arranque
+local lastW = 0
+win:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+	local w = win.AbsoluteSize.X
+	if math.abs(w - lastW) > 4 then lastW = w renderTabs() end
+end)
+rebuildBookmarks()
+newTab()
