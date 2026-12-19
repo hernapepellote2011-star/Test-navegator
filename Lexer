@@ -1,1 +1,266 @@
+-- lexer.lua — tokenizador ES2020 (identificadores, números, strings, templates, regex, puntuación)
+return function(JS)
+local sub, byte, find = string.sub, string.byte, string.find
+local utf8char = utf8.char
 
+local REGEX_AFTER = {["return"]=true,["typeof"]=true,["case"]=true,["in"]=true,["of"]=true,["delete"]=true,
+	["void"]=true,["throw"]=true,["new"]=true,["else"]=true,["do"]=true,["instanceof"]=true,["yield"]=true,["await"]=true}
+local P3 = {["..."]=true,["==="]=true,["!=="]=true,["**="]=true,["<<="]=true,[">>="]=true,[">>>"]=true,["&&="]=true,["||="]=true,["??="]=true}
+local P2 = {["=>"]=true,["=="]=true,["!="]=true,["<="]=true,[">="]=true,["&&"]=true,["||"]=true,["??"]=true,["?."]=true,
+	["++"]=true,["--"]=true,["+="]=true,["-="]=true,["*="]=true,["/="]=true,["%="]=true,["&="]=true,["|="]=true,["^="]=true,
+	["**"]=true,["<<"]=true,[">>"]=true}
+local P1 = {}
+for c in ("{}()[];,<>+-*/%&|^!~?:=.@"):gmatch(".") do P1[c] = true end
+
+local ESC = {n="\n", t="\t", r="\r", b="\b", f="\f", v="\v"}
+
+local function readEscape(src, k)
+	local c = sub(src, k, k)
+	if ESC[c] then return ESC[c], k + 1 end
+	if c == "x" then
+		local n = tonumber(sub(src, k + 1, k + 2), 16)
+		return utf8char(n or 63), k + 3
+	end
+	if c == "u" then
+		local cp, nk
+		if sub(src, k + 1, k + 1) == "{" then
+			local e = find(src, "}", k + 2, true) or k + 2
+			cp = tonumber(sub(src, k + 2, e - 1), 16)
+			nk = e + 1
+		else
+			cp = tonumber(sub(src, k + 1, k + 4), 16)
+			nk = k + 5
+			if cp and cp >= 0xD800 and cp <= 0xDBFF and sub(src, nk, nk + 1) == "\\u" then
+				local lo = tonumber(sub(src, nk + 2, nk + 5), 16)
+				if lo and lo >= 0xDC00 and lo <= 0xDFFF then
+					cp = 0x10000 + (cp - 0xD800) * 0x400 + (lo - 0xDC00)
+					nk = nk + 6
+				end
+			end
+		end
+		if not cp then return "?", nk end
+		if cp >= 0xD800 and cp <= 0xDFFF then cp = 0xFFFD end
+		if cp > 0x10FFFF then cp = 0xFFFD end
+		return utf8char(cp), nk
+	end
+	if c == "\r" then
+		if sub(src, k + 1, k + 1) == "\n" then return "", k + 2 end
+		return "", k + 1
+	end
+	if c == "\n" then return "", k + 1 end
+	if c == "0" and not find(sub(src, k + 1, k + 1), "^%d") then return "\0", k + 1 end
+	return c, k + 1
+end
+
+local function readString(src, i, q)
+	local buf = {}
+	local j = i + 1
+	local pat = (q == '"') and '["\\\n]' or "['\\\n]"
+	while true do
+		local k = find(src, pat, j)
+		if not k then error("SyntaxError: string sin cerrar", 0) end
+		buf[#buf + 1] = sub(src, j, k - 1)
+		local c = sub(src, k, k)
+		if c == q then return table.concat(buf), k + 1
+		elseif c == "\n" then error("SyntaxError: string sin cerrar", 0)
+		else
+			local s, nj = readEscape(src, k + 1)
+			buf[#buf + 1] = s
+			j = nj
+		end
+	end
+end
+
+local function readNumber(src, i)
+	local c2 = sub(src, i, i + 1)
+	local val, e
+	if c2 == "0x" or c2 == "0X" then
+		local _, e1 = find(src, "^[%x_]+", i + 2)
+		e = e1 or (i + 1)
+		val = tonumber((sub(src, i + 2, e):gsub("_", "")), 16) or 0
+	elseif c2 == "0b" or c2 == "0B" then
+		local _, e1 = find(src, "^[01_]+", i + 2)
+		e = e1 or (i + 1)
+		val = tonumber((sub(src, i + 2, e):gsub("_", "")), 2) or 0
+	elseif c2 == "0o" or c2 == "0O" then
+		local _, e1 = find(src, "^[0-7_]+", i + 2)
+		e = e1 or (i + 1)
+		val = tonumber((sub(src, i + 2, e):gsub("_", "")), 8) or 0
+	else
+		local _, e1 = find(src, "^[%d_]*%.?[%d_]*", i)
+		local _, e2 = find(src, "^[eE][%+%-]?%d+", e1 + 1)
+		e = e2 or e1
+		val = tonumber((sub(src, i, e):gsub("_", ""))) or 0
+	end
+	if sub(src, e + 1, e + 1) == "n" then e = e + 1 end
+	return val, e + 1
+end
+
+local function readRegex(src, i)
+	local j = i + 1
+	local inClass = false
+	while true do
+		local c = byte(src, j)
+		if not c or c == 10 then error("SyntaxError: regex sin cerrar", 0) end
+		if c == 92 then j = j + 2
+		elseif c == 91 then inClass = true; j = j + 1
+		elseif c == 93 then inClass = false; j = j + 1
+		elseif c == 47 and not inClass then break
+		else j = j + 1 end
+	end
+	local _, e = find(src, "^%a*", j + 1)
+	return sub(src, i + 1, j - 1), sub(src, j + 1, e), e + 1
+end
+
+local function regexAllowed(prev)
+	if not prev then return true end
+	local t = prev.t
+	if t == "num" or t == "str" or t == "tpl" or t == "regex" then return false end
+	if t == "id" then return REGEX_AFTER[prev.v] == true end
+	if t == "punc" then
+		local v = prev.v
+		if v == ")" or v == "]" then return false end
+		return true
+	end
+	return true
+end
+
+local tokenize
+
+local function readTemplate(src, i)
+	local quasis, raws, exprs = {}, {}, {}
+	local cur, raw = {}, {}
+	local j = i + 1
+	while true do
+		local k = find(src, "[`\\$]", j)
+		if not k then error("SyntaxError: template sin cerrar", 0) end
+		cur[#cur + 1] = sub(src, j, k - 1)
+		raw[#raw + 1] = sub(src, j, k - 1)
+		local c = sub(src, k, k)
+		if c == "`" then
+			quasis[#quasis + 1] = table.concat(cur)
+			raws[#raws + 1] = table.concat(raw)
+			return quasis, raws, exprs, k + 1
+		elseif c == "\\" then
+			local s, nj = readEscape(src, k + 1)
+			cur[#cur + 1] = s
+			raw[#raw + 1] = sub(src, k, nj - 1)
+			j = nj
+		else
+			if sub(src, k + 1, k + 1) == "{" then
+				quasis[#quasis + 1] = table.concat(cur)
+				raws[#raws + 1] = table.concat(raw)
+				cur, raw = {}, {}
+				local toks, nj = tokenize(src, k + 2, true)
+				exprs[#exprs + 1] = toks
+				j = nj
+			else
+				cur[#cur + 1] = "$"
+				raw[#raw + 1] = "$"
+				j = k + 1
+			end
+		end
+	end
+end
+
+function tokenize(src, i, stopBrace)
+	local toks, n = {}, 0
+	local len = #src
+	local nl = false
+	local depth = 0
+	if i == 1 and sub(src, 1, 2) == "#!" then
+		i = find(src, "\n", 1, true) or (len + 1)
+	end
+	while true do
+		while true do
+			local _, e = find(src, "^[ \t\r\v\f]+", i)
+			if e then i = e + 1 end
+			local c = byte(src, i)
+			if c == 10 then nl = true; i = i + 1
+			elseif c == 47 then
+				local c2 = byte(src, i + 1)
+				if c2 == 47 then
+					i = find(src, "\n", i, true) or (len + 1)
+				elseif c2 == 42 then
+					local e2 = find(src, "*/", i + 2, true)
+					if not e2 then error("SyntaxError: comentario sin cerrar", 0) end
+					if find(sub(src, i, e2), "\n", 1, true) then nl = true end
+					i = e2 + 2
+				else break end
+			elseif c == 0xC2 and byte(src, i + 1) == 0xA0 then i = i + 2
+			elseif c == 0xEF and byte(src, i + 1) == 0xBB and byte(src, i + 2) == 0xBF then i = i + 3
+			elseif c == 0xE2 and byte(src, i + 1) == 0x80 and (byte(src, i + 2) == 0xA8 or byte(src, i + 2) == 0xA9) then
+				nl = true; i = i + 3
+			else break end
+		end
+		if i > len then break end
+		local c = byte(src, i)
+		local start = i
+		local t, v, extra
+		if (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 or c == 36 or c >= 128 then
+			local _, e = find(src, "^[%w_$\128-\255]+", i)
+			t, v = "id", sub(src, i, e)
+			i = e + 1
+		elseif c == 35 then
+			local _, e = find(src, "^#[%w_$\128-\255]+", i)
+			if not e then error("SyntaxError: '#' inesperado", 0) end
+			t, v = "id", sub(src, i, e)
+			i = e + 1
+		elseif (c >= 48 and c <= 57) or (c == 46 and (byte(src, i + 1) or 0) >= 48 and (byte(src, i + 1) or 0) <= 57) then
+			t = "num"
+			v, i = readNumber(src, i)
+		elseif c == 34 or c == 39 then
+			t = "str"
+			v, i = readString(src, i, string.char(c))
+		elseif c == 96 then
+			t = "tpl"
+			local quasis, raws, exprs, ni = readTemplate(src, i)
+			v = quasis
+			extra = {raws = raws, exprs = exprs}
+			i = ni
+		elseif c == 47 and regexAllowed(toks[n]) then
+			t = "regex"
+			local body, flags, ni = readRegex(src, i)
+			v = body
+			extra = {flags = flags}
+			i = ni
+		else
+			local s3 = sub(src, i, i + 2)
+			local s2 = sub(src, i, i + 1)
+			if sub(src, i, i + 3) == ">>>=" then
+				t, v = "punc", ">>>="; i = i + 4
+			elseif P3[s3] then
+				t, v = "punc", s3; i = i + 3
+			elseif P2[s2] and not (s2 == "?." and (byte(src, i + 2) or 0) >= 48 and (byte(src, i + 2) or 0) <= 57) then
+				t, v = "punc", s2; i = i + 2
+			else
+				local s1 = sub(src, i, i)
+				if not P1[s1] then error("SyntaxError: carácter inesperado '" .. s1 .. "'", 0) end
+				if s1 == "{" then depth = depth + 1
+				elseif s1 == "}" then
+					if depth == 0 and stopBrace then
+						n = n + 1
+						toks[n] = {t = "eof", nl = nl, p = i}
+						return toks, i + 1
+					end
+					depth = depth - 1
+				end
+				t, v = "punc", s1; i = i + 1
+			end
+		end
+		n = n + 1
+		local tk = {t = t, v = v, nl = nl, p = start}
+		if extra then for k, val in pairs(extra) do tk[k] = val end end
+		toks[n] = tk
+		nl = false
+	end
+	n = n + 1
+	toks[n] = {t = "eof", nl = nl, p = len + 1}
+	return toks, i
+end
+
+function JS.tokenize(src)
+	local toks = tokenize(src, 1, false)
+	return toks
+end
+end
