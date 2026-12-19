@@ -1,1 +1,546 @@
+-- regex.lua — motor de expresiones regulares estilo JS (backtracking)
+return function(JS)
+local byte, sub, find, lower = string.byte, string.sub, string.find, string.lower
+local utf8char = utf8.char
 
+local function decode(s, i)
+	local b = byte(s, i)
+	if not b then return nil, 0 end
+	if b < 0x80 then return b, 1 end
+	local b2 = byte(s, i + 1) or 128
+	if b < 0xE0 then return (b - 192) * 64 + (b2 - 128), 2 end
+	local b3 = byte(s, i + 2) or 128
+	if b < 0xF0 then return (b - 224) * 4096 + (b2 - 128) * 64 + (b3 - 128), 3 end
+	local b4 = byte(s, i + 3) or 128
+	return (b - 240) * 262144 + (b2 - 128) * 4096 + (b3 - 128) * 64 + (b4 - 128), 4
+end
+local function decodeBack(s, i) -- carácter que termina justo antes de i
+	if i <= 1 then return nil, 0 end
+	local j = i - 1
+	while j > 1 and byte(s, j) >= 0x80 and byte(s, j) < 0xC0 do j = j - 1 end
+	local cp, len = decode(s, j)
+	return cp, i - j
+end
+
+local function isDigit(c) return c >= 48 and c <= 57 end
+local function isWord(c) return (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 end
+local function isSpace(c)
+	return c == 32 or (c >= 9 and c <= 13) or c == 160 or c == 0xFEFF or c == 0x2028 or c == 0x2029 or (c >= 0x2000 and c <= 0x200A) or c == 0x3000 or c == 0x1680 or c == 0x202F or c == 0x205F
+end
+local function isNL(c) return c == 10 or c == 13 or c == 0x2028 or c == 0x2029 end
+local function fold(c) if c >= 65 and c <= 90 then return c + 32 end return c end
+local function isLetter(c) return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c >= 0xC0 end
+
+local function parse(src, flags)
+	local pos = 1
+	local ngroups = 0
+	local names = {}
+	local parseAlt
+
+	local function peek() return sub(src, pos, pos) end
+	local function fail(msg) error("SyntaxError: Invalid regular expression: /" .. src .. "/: " .. msg, 0) end
+
+	local function readCodeEscape(c)
+		if c == "n" then return 10 elseif c == "r" then return 13 elseif c == "t" then return 9
+		elseif c == "v" then return 11 elseif c == "f" then return 12 elseif c == "0" then return 0
+		elseif c == "x" then
+			local h = sub(src, pos, pos + 1)
+			if find(h, "^%x%x$") then pos = pos + 2; return tonumber(h, 16) end
+			return 120
+		elseif c == "u" then
+			if peek() == "{" then
+				local e = find(src, "}", pos, true)
+				if e then
+					local cp = tonumber(sub(src, pos + 1, e - 1), 16)
+					pos = e + 1
+					return cp or 117
+				end
+			end
+			local h = sub(src, pos, pos + 3)
+			if find(h, "^%x%x%x%x$") then
+				pos = pos + 4
+				local cp = tonumber(h, 16)
+				if cp >= 0xD800 and cp <= 0xDBFF and sub(src, pos, pos + 1) == "\\u" then
+					local lo = tonumber(sub(src, pos + 2, pos + 5), 16)
+					if lo and lo >= 0xDC00 and lo <= 0xDFFF then
+						pos = pos + 6
+						cp = 0x10000 + (cp - 0xD800) * 0x400 + (lo - 0xDC00)
+					end
+				end
+				return cp
+			end
+			return 117
+		elseif c == "c" then
+			local l = sub(src, pos, pos)
+			if find(l, "^%a$") then pos = pos + 1; return byte(l) % 32 end
+			return 92
+		end
+		return nil
+	end
+
+	local function propPred(name)
+		if name == "L" or name == "Letter" or name == "Alphabetic" then return isLetter
+		elseif name == "Lu" then return function(c) return (c >= 65 and c <= 90) or (c >= 0xC0 and c <= 0xDE) end
+		elseif name == "Ll" then return function(c) return (c >= 97 and c <= 122) or (c >= 0xDF and c <= 0xFF) end
+		elseif name == "N" or name == "Nd" then return isDigit
+		elseif name == "P" then return function(c) return (c >= 33 and c <= 47 and c ~= 36 and c ~= 43) or (c >= 58 and c <= 64 and c ~= 60 and c ~= 61 and c ~= 62) or c == 91 or c == 92 or c == 93 or c == 95 or c == 123 or c == 125 end
+		elseif name == "S" then return function(c) return c == 36 or c == 43 or c == 60 or c == 61 or c == 62 or c == 94 or c == 96 or c == 124 or c == 126 end
+		elseif name == "Z" or name == "Zs" then return isSpace
+		elseif name == "Emoji" or name == "Emoji_Presentation" or name == "Extended_Pictographic" then return function(c) return c >= 0x1F300 end end
+		return function() return false end
+	end
+
+	-- escape dentro o fuera de clase: devuelve nodo
+	local function parseEscape(inClass)
+		local c = peek()
+		if c == "" then fail("\\ at end of pattern") end
+		pos = pos + 1
+		if c == "d" then return {t = "set", items = {isDigit}, neg = false}
+		elseif c == "D" then return {t = "set", items = {isDigit}, neg = true}
+		elseif c == "w" then return {t = "set", items = {isWord}, neg = false}
+		elseif c == "W" then return {t = "set", items = {isWord}, neg = true}
+		elseif c == "s" then return {t = "set", items = {isSpace}, neg = false}
+		elseif c == "S" then return {t = "set", items = {isSpace}, neg = true}
+		elseif (c == "p" or c == "P") and peek() == "{" then
+			local e = find(src, "}", pos, true)
+			local name = sub(src, pos + 1, (e or pos) - 1)
+			name = name:gsub("^[%w_]+=", "")
+			pos = (e or pos) + 1
+			return {t = "set", items = {propPred(name)}, neg = (c == "P")}
+		elseif not inClass and c == "b" then return {t = "wordb", neg = false}
+		elseif not inClass and c == "B" then return {t = "wordb", neg = true}
+		elseif inClass and c == "b" then return {t = "chr", c = 8}
+		elseif not inClass and find(c, "^[1-9]$") then
+			local d = c
+			while find(peek(), "^%d$") do d = d .. peek(); pos = pos + 1 end
+			return {t = "backref", n = tonumber(d)}
+		elseif not inClass and c == "k" and peek() == "<" then
+			local e = find(src, ">", pos, true)
+			local name = sub(src, pos + 1, e - 1)
+			pos = e + 1
+			return {t = "backref", name = name}
+		end
+		local code = readCodeEscape(c)
+		if code then return {t = "chr", c = code} end
+		local cp, len = decode(src, pos - 1)
+		pos = pos - 1 + len
+		return {t = "chr", c = cp}
+	end
+
+	local function parseClass()
+		pos = pos + 1 -- [
+		local neg = false
+		if peek() == "^" then neg = true; pos = pos + 1 end
+		local items = {}
+		while true do
+			local c = peek()
+			if c == "" then fail("Unterminated character class") end
+			if c == "]" then pos = pos + 1; break end
+			local lo
+			if c == "\\" then
+				pos = pos + 1
+				local n = parseEscape(true)
+				if n.t == "set" then items[#items + 1] = function(cp) local r = false; for _, f in ipairs(n.items) do if f(cp) then r = true end end; if n.neg then return not r end return r end
+				else lo = n.c end
+			else
+				local cp, len = decode(src, pos)
+				lo = cp
+				pos = pos + len
+			end
+			if lo then
+				if peek() == "-" and sub(src, pos + 1, pos + 1) ~= "]" and sub(src, pos + 1, pos + 1) ~= "" then
+					pos = pos + 1
+					local hi
+					if peek() == "\\" then
+						pos = pos + 1
+						local n = parseEscape(true)
+						if n.t == "chr" then hi = n.c else items[#items + 1] = {lo, lo}; items[#items + 1] = {45, 45}; hi = nil end
+					else
+						local cp, len = decode(src, pos)
+						hi = cp
+						pos = pos + len
+					end
+					if hi then items[#items + 1] = {lo, hi} end
+				else
+					items[#items + 1] = {lo, lo}
+				end
+			end
+		end
+		return {t = "set", items = items, neg = neg}
+	end
+
+	local function parseAtom()
+		local c = peek()
+		if c == "(" then
+			pos = pos + 1
+			if sub(src, pos, pos + 1) == "?:" then
+				pos = pos + 2
+				local inner = parseAlt()
+				if peek() ~= ")" then fail("Unterminated group") end
+				pos = pos + 1
+				return {t = "ncgroup", node = inner}
+			elseif sub(src, pos, pos + 1) == "?=" or sub(src, pos, pos + 1) == "?!" then
+				local neg = sub(src, pos + 1, pos + 1) == "!"
+				pos = pos + 2
+				local inner = parseAlt()
+				if peek() ~= ")" then fail("Unterminated group") end
+				pos = pos + 1
+				return {t = "look", node = inner, neg = neg}
+			elseif sub(src, pos, pos + 2) == "?<=" or sub(src, pos, pos + 2) == "?<!" then
+				local neg = sub(src, pos + 2, pos + 2) == "!"
+				pos = pos + 3
+				local inner = parseAlt()
+				if peek() ~= ")" then fail("Unterminated group") end
+				pos = pos + 1
+				return {t = "lookbehind", node = inner, neg = neg}
+			end
+			ngroups = ngroups + 1
+			local idx = ngroups
+			if sub(src, pos, pos + 1) == "?<" then
+				local e = find(src, ">", pos, true)
+				names[sub(src, pos + 2, e - 1)] = idx
+				pos = e + 1
+			end
+			local inner = parseAlt()
+			if peek() ~= ")" then fail("Unterminated group") end
+			pos = pos + 1
+			return {t = "group", n = idx, node = inner}
+		elseif c == "[" then return parseClass()
+		elseif c == "." then pos = pos + 1; return {t = "any"}
+		elseif c == "^" then pos = pos + 1; return {t = "bol"}
+		elseif c == "$" then pos = pos + 1; return {t = "eol"}
+		elseif c == "\\" then pos = pos + 1; return parseEscape(false)
+		end
+		local cp, len = decode(src, pos)
+		pos = pos + len
+		return {t = "chr", c = cp}
+	end
+
+	local function parseQuant(atom)
+		local c = peek()
+		local min, max
+		if c == "*" then min, max = 0, math.huge; pos = pos + 1
+		elseif c == "+" then min, max = 1, math.huge; pos = pos + 1
+		elseif c == "?" then min, max = 0, 1; pos = pos + 1
+		elseif c == "{" then
+			local a, b, e = nil, nil, nil
+			local s1, e1, n1 = find(src, "^{(%d+)}", pos)
+			if s1 then min, max = tonumber(n1), tonumber(n1); pos = e1 + 1
+			else
+				local s2, e2, n2 = find(src, "^{(%d+),}", pos)
+				if s2 then min, max = tonumber(n2), math.huge; pos = e2 + 1
+				else
+					local s3, e3, n3, m3 = find(src, "^{(%d+),(%d+)}", pos)
+					if s3 then min, max = tonumber(n3), tonumber(m3); pos = e3 + 1 end
+				end
+			end
+			if not min then return atom end
+		else return atom end
+		local greedy = true
+		if peek() == "?" then greedy = false; pos = pos + 1 end
+		return {t = "rep", node = atom, min = min, max = max, greedy = greedy}
+	end
+
+	local function parseSeq()
+		local items = {}
+		while true do
+			local c = peek()
+			if c == "" or c == "|" or c == ")" then break end
+			local atom = parseAtom()
+			if atom.t ~= "bol" and atom.t ~= "eol" and atom.t ~= "wordb" and atom.t ~= "look" and atom.t ~= "lookbehind" or atom.t == "look" then
+				atom = parseQuant(atom)
+			end
+			items[#items + 1] = atom
+		end
+		return {t = "seq", items = items}
+	end
+
+	function parseAlt()
+		local alts = {parseSeq()}
+		while peek() == "|" do
+			pos = pos + 1
+			alts[#alts + 1] = parseSeq()
+		end
+		if #alts == 1 then return alts[1] end
+		return {t = "alt", alts = alts}
+	end
+
+	local ast = parseAlt()
+	if pos <= #src then fail("Unmatched ')'") end
+	return ast, ngroups, names
+end
+
+local function compile(ast, R, icase, multiline, dotall, names)
+	local comp
+	local function setTest(node)
+		local items, neg = node.items, node.neg
+		return function(cp)
+			local r = false
+			for i = 1, #items do
+				local it = items[i]
+				if type(it) == "function" then
+					if it(cp) then r = true; break end
+				elseif cp >= it[1] and cp <= it[2] then r = true; break
+				elseif icase then
+					local f = fold(cp)
+					local up = (cp >= 97 and cp <= 122) and cp - 32 or cp
+					if (f >= it[1] and f <= it[2]) or (up >= it[1] and up <= it[2]) then r = true; break end
+				end
+			end
+			if neg then return not r end
+			return r
+		end
+	end
+	local function singleTest(node)
+		local t = node.t
+		if t == "chr" then
+			local c = node.c
+			if icase then local fc = fold(c); return function(cp) return fold(cp) == fc end end
+			return function(cp) return cp == c end
+		elseif t == "any" then
+			if dotall then return function(cp) return true end end
+			return function(cp) return not isNL(cp) end
+		elseif t == "set" then return setTest(node) end
+		return nil
+	end
+
+	function comp(node)
+		local t = node.t
+		if t == "chr" or t == "any" or t == "set" then
+			local test = singleTest(node)
+			return function(i, k)
+				local cp, len = decode(R.s, i)
+				if cp and test(cp) then return k(i + len) end
+				return false
+			end
+		elseif t == "seq" then
+			local items = node.items
+			local ms = {}
+			local idx = 1
+			while idx <= #items do
+				local it = items[idx]
+				if it.t == "chr" and not icase then
+					local buf = {}
+					while items[idx] and items[idx].t == "chr" and (items[idx + 1] == nil or true) do
+						buf[#buf + 1] = utf8char(items[idx].c)
+						idx = idx + 1
+					end
+					local lit = table.concat(buf)
+					local n = #lit
+					ms[#ms + 1] = function(i, k)
+						if sub(R.s, i, i + n - 1) == lit then return k(i + n) end
+						return false
+					end
+				else
+					ms[#ms + 1] = comp(it)
+					idx = idx + 1
+				end
+			end
+			local n = #ms
+			if n == 0 then return function(i, k) return k(i) end end
+			if n == 1 then return ms[1] end
+			local function build(j)
+				if j == n then return ms[n] end
+				local m, rest = ms[j], build(j + 1)
+				return function(i, k) return m(i, function(p) return rest(p, k) end) end
+			end
+			return build(1)
+		elseif t == "alt" then
+			local ms = {}
+			for i, a in ipairs(node.alts) do ms[i] = comp(a) end
+			return function(i, k)
+				for j = 1, #ms do
+					if ms[j](i, k) then return true end
+				end
+				return false
+			end
+		elseif t == "ncgroup" then return comp(node.node)
+		elseif t == "group" then
+			local n = node.n
+			local inner = comp(node.node)
+			return function(i, k)
+				local caps = R.caps
+				local oldOpen = caps.o[n]
+				caps.o[n] = i
+				local r = inner(i, function(j)
+					local os, oe = caps[2 * n - 1], caps[2 * n]
+					caps[2 * n - 1] = caps.o[n]
+					caps[2 * n] = j
+					if k(j) then return true end
+					caps[2 * n - 1], caps[2 * n] = os, oe
+					return false
+				end)
+				if not r then caps.o[n] = oldOpen end
+				return r
+			end
+		elseif t == "rep" then
+			local min, max, greedy = node.min, node.max, node.greedy
+			local test = singleTest(node.node)
+			if test then
+				return function(i, k)
+					local s = R.s
+					local positions = {i}
+					local cnt, j = 0, i
+					if greedy then
+						while cnt < max do
+							local cp, len = decode(s, j)
+							if not cp or not test(cp) then break end
+							j = j + len
+							cnt = cnt + 1
+							positions[cnt + 1] = j
+						end
+						for c = cnt, min, -1 do
+							if k(positions[c + 1]) then return true end
+						end
+						return false
+					end
+					while true do
+						if cnt >= min and k(j) then return true end
+						if cnt >= max then return false end
+						local cp, len = decode(s, j)
+						if not cp or not test(cp) then return false end
+						j = j + len
+						cnt = cnt + 1
+					end
+				end
+			end
+			local inner = comp(node.node)
+			local function loop(i, k, count)
+				if greedy then
+					if count < max then
+						if inner(i, function(j)
+							if j == i and count >= min then return false end
+							return loop(j, k, count + 1)
+						end) then return true end
+					end
+					if count >= min then return k(i) end
+					return false
+				end
+				if count >= min and k(i) then return true end
+				if count < max then
+					return inner(i, function(j)
+						if j == i and count >= min then return false end
+						return loop(j, k, count + 1)
+					end)
+				end
+				return false
+			end
+			return function(i, k) return loop(i, k, 0) end
+		elseif t == "bol" then
+			return function(i, k)
+				if i == 1 then return k(i) end
+				if multiline then
+					local cp = decodeBack(R.s, i)
+					if cp and isNL(cp) then return k(i) end
+				end
+				return false
+			end
+		elseif t == "eol" then
+			return function(i, k)
+				local s = R.s
+				if i == #s + 1 then return k(i) end
+				if multiline then
+					local cp = decode(s, i)
+					if cp and isNL(cp) then return k(i) end
+				end
+				return false
+			end
+		elseif t == "wordb" then
+			local neg = node.neg
+			return function(i, k)
+				local s = R.s
+				local a = decodeBack(s, i)
+				local b = decode(s, i)
+				local wa = a and isWord(a) or false
+				local wb = b and isWord(b) or false
+				local at = wa ~= wb
+				if neg then at = not at end
+				if at then return k(i) end
+				return false
+			end
+		elseif t == "backref" then
+			return function(i, k)
+				local n = node.n or names[node.name]
+				local caps = R.caps
+				local s0, e0 = caps[2 * n - 1], caps[2 * n]
+				if not s0 then return k(i) end
+				local str = sub(R.s, s0, e0 - 1)
+				local cand = sub(R.s, i, i + #str - 1)
+				if cand == str or (icase and lower(cand) == lower(str)) then return k(i + #str) end
+				return false
+			end
+		elseif t == "look" then
+			local inner = comp(node.node)
+			local neg = node.neg
+			return function(i, k)
+				local caps = R.caps
+				local saved = {}
+				for key, v in pairs(caps) do if type(key) == "number" then saved[key] = v end end
+				local ok = inner(i, function() return true end)
+				if neg then
+					for key in pairs(caps) do if type(key) == "number" then caps[key] = saved[key] end end
+					if ok then return false end
+					return k(i)
+				end
+				if not ok then return false end
+				if k(i) then return true end
+				for key in pairs(caps) do if type(key) == "number" then caps[key] = saved[key] end end
+				return false
+			end
+		elseif t == "lookbehind" then
+			local inner = comp(node.node)
+			local neg = node.neg
+			return function(i, k)
+				local found = false
+				for start = i, 1, -1 do
+					if inner(start, function(j) return j == i end) then found = true; break end
+				end
+				if neg then
+					if found then return false end
+					return k(i)
+				end
+				if not found then return false end
+				return k(i)
+			end
+		end
+		error("regex: nodo desconocido " .. tostring(t), 0)
+	end
+	return comp(ast)
+end
+
+function JS.regexCompile(pattern, flags)
+	flags = flags or ""
+	local ast, ngroups, names = parse(pattern, flags)
+	local R = {s = "", caps = {o = {}}}
+	local icase = find(flags, "i", 1, true) ~= nil
+	local prog = compile(ast, R, icase, find(flags, "m", 1, true) ~= nil, find(flags, "s", 1, true) ~= nil, names)
+	-- prefijo literal para acelerar
+	local lit
+	if ast.t == "seq" and ast.items[1] and ast.items[1].t == "chr" and not icase then lit = utf8char(ast.items[1].c) end
+	local sticky = find(flags, "y", 1, true) ~= nil
+	local rx = {ngroups = ngroups, names = names}
+	-- exec: devuelve startIdx, endIdxExclusive, caps (o nil)
+	function rx.exec(s, from)
+		local len = #s
+		local i = from or 1
+		while i <= len + 1 do
+			if lit and not sticky then
+				i = find(s, lit, i, true)
+				if not i then return nil end
+			end
+			R.s = s
+			R.caps = {o = {}}
+			local e
+			if prog(i, function(j) e = j; return true end) then
+				return i, e, R.caps
+			end
+			if sticky then return nil end
+			i = i + 1
+			while i <= len and byte(s, i) >= 0x80 and byte(s, i) < 0xC0 do i = i + 1 end
+		end
+		return nil
+	end
+	return rx
+end
+JS.utf8decode = decode
+end
