@@ -1,1 +1,48 @@
+local BASE, httpGet = ...
+assert(type(BASE) == "string", "[JSX] falta BASE")
+if BASE:sub(-1) ~= "/" then BASE = BASE .. "/" end
 
+local JS = {VERSION = "1.0.0", BASE = BASE}
+JS.UNDEF = setmetatable({}, {__tostring = function() return "undefined" end})
+JS.NULL = setmetatable({}, {__tostring = function() return "null" end})
+JS.httpGet = httpGet or function(url) return game:HttpGet(url) end
+JS.logs = {}
+JS.print = function(level, text)
+	JS.logs[#JS.logs + 1] = {level = level, text = text}
+	if #JS.logs > 300 then table.remove(JS.logs, 1) end
+end
+
+local loaded, missing = {}, {}
+function JS.fetchModule(name)
+	local cap = name:sub(1, 1):upper() .. name:sub(2)
+	local cands = {BASE .. cap, BASE .. name, BASE .. name .. ".lua", BASE .. cap .. ".lua"}
+	for _, url in ipairs(cands) do
+		local ok, src = pcall(JS.httpGet, url)
+		if ok and type(src) == "string" and #src >= 10 and not src:match("^%s*404: Not Found") then
+			local fn, err = loadstring(src, "=" .. name)
+			if not fn then error("[JSX] error de sintaxis en " .. name .. ": " .. tostring(err), 0) end
+			return fn()
+		end
+	end
+	return nil, "missing"
+end
+
+local REQUIRED = {lexer = true, parser = true, regex = true, interp = true}
+local ORDER = {"lexer", "parser", "regex", "interp", "runtime", "dom", "webapi", "esm", "page", "selftest"}
+for _, name in ipairs(ORDER) do
+	local ok, mod, why = pcall(JS.fetchModule, name)
+	if not ok then error(tostring(mod), 0) end
+	if mod == nil and why == "missing" then
+		if REQUIRED[name] then error("[JSX] falta el módulo obligatorio " .. name, 0) end
+		missing[#missing + 1] = name
+	else
+		if type(mod) == "function" then
+			local ok2, err = pcall(mod, JS)
+			if not ok2 then error("[JSX] fallo al iniciar " .. name .. ": " .. tostring(err), 0) end
+		end
+		loaded[#loaded + 1] = name
+	end
+end
+JS.missing = missing
+JS.loaded = loaded
+return JS
