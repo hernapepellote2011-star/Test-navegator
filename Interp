@@ -1,1 +1,1653 @@
+-- interp.lua — núcleo del intérprete: valores, objetos, scopes, evaluación, clases, generadores, async
+return function(JS)
+local UNDEF, NULL = JS.UNDEF, JS.NULL
+local floor, huge, abs, fmod = math.floor, math.huge, math.abs, math.fmod
+local sub, byte, find, format, rep = string.sub, string.byte, string.find, string.format, string.rep
+local type, tostring, tonumber, pairs, ipairs, error, pcall = type, tostring, tonumber, pairs, ipairs, error, pcall
+local cocreate, coresume, coyield, costatus, corunning = coroutine.create, coroutine.resume, coroutine.yield, coroutine.status, coroutine.running
+local concat = table.concat
 
+local I = {}
+JS.I = I
+local P = {}
+JS.protos = P
+local function rawObj(proto) return {props = {}, keys = {}, proto = proto, class = "Object"} end
+P.Object = rawObj(nil)
+for _, nm in ipairs({"Function","Array","String","Number","Boolean","Symbol","Error","Promise","RegExp","Date","Map","Set","WeakMap","WeakSet","Generator","Iterator","BigInt"}) do
+	P[nm] = rawObj(P.Object)
+end
+for _, nm in ipairs({"TypeError","RangeError","SyntaxError","ReferenceError","EvalError","URIError"}) do P[nm] = rawObj(P.Error) end
+P.Generator.proto = P.Iterator
+local function newObj(proto) return rawObj(proto or P.Object) end
+local function newArray(list, n) return {props = {}, keys = {}, proto = P.Array, class = "Array", arr = list or {}, n = n or (list and #list or 0)} end
+
+local function newSymbol(desc) return {class = "Symbol", desc = desc} end
+local Sym = {}
+for _, nm in ipairs({"iterator","asyncIterator","hasInstance","toPrimitive","toStringTag","species"}) do Sym[nm] = newSymbol("Symbol." .. nm) end
+JS.Sym = Sym
+
+local globalObj = newObj(P.Object)
+local globalScope = {v = globalObj.props}
+JS.globalObj, JS.globalScope = globalObj, globalScope
+globalObj.props["this"] = globalObj
+
+local eval, exec, callFn, construct, getMember, setMember, iterNext, bindPattern, makeFunction, throwError
+local toStr, toNum, toKey, truthy, toPrimitive, typeOf, getFromObj, setOwn, isObject
+
+-- ===== errores =====
+local function makeError(kind, msg)
+	local o = newObj(P[kind] or P.Error)
+	o.class = "Error"
+	o.props.message = msg
+	o.props.stack = kind .. ": " .. msg
+	return o
+end
+local function throw(v) error({jsthrow = true, v = v}, 0) end
+function throwError(kind, msg) throw(makeError(kind, msg)) end
+local function keyStr(k)
+	if type(k) == "table" then return "Symbol(" .. tostring(k.desc or "") .. ")" end
+	return tostring(k)
+end
+local function errToJS(e)
+	if type(e) == "table" then
+		if e.jsthrow then return e.v end
+		if e.fatal or e.genret then error(e, 0) end
+	end
+	local msg = tostring(e)
+	local kind, rest = msg:match("^(%a*Error): (.*)$")
+	if kind and P[kind] then return makeError(kind, rest) end
+	msg = msg:gsub("^[^\n]-:%d+: ", "")
+	return makeError("Error", msg)
+end
+
+-- ===== conversiones =====
+local function expandExp(s)
+	local sign, m, e = s:match("^(-?)([%d%.]+)e([%+%-]%d+)$")
+	if not m then return s end
+	e = tonumber(e)
+	if e >= -6 and e < 21 then
+		local digits = (m:gsub("%.", ""))
+		local dot = find(m, ".", 1, true)
+		local intLen = (dot or (#m + 1)) - 1
+		local point = intLen + e
+		if point <= 0 then return sign .. "0." .. rep("0", -point) .. digits
+		elseif point >= #digits then return sign .. digits .. rep("0", point - #digits)
+		else return sign .. sub(digits, 1, point) .. "." .. sub(digits, point + 1) end
+	end
+	return sign .. m .. "e" .. (e >= 0 and "+" or "-") .. abs(e)
+end
+local function numToStr(n)
+	if n ~= n then return "NaN" end
+	if n == huge then return "Infinity" elseif n == -huge then return "-Infinity" end
+	if n == 0 then return "0" end
+	if n == floor(n) and abs(n) < 1e21 then
+		if abs(n) < 9007199254740992 then return format("%d", n) end
+		return format("%.0f", n)
+	end
+	for p = 15, 17 do
+		local s = format("%." .. p .. "g", n)
+		if tonumber(s) == n then return expandExp(s) end
+	end
+	return expandExp(format("%.17g", n))
+end
+JS.numToStr = numToStr
+
+function typeOf(v)
+	local t = type(v)
+	if v == UNDEF then return "undefined" end
+	if v == NULL then return "object" end
+	if t == "number" or t == "string" or t == "boolean" then return t end
+	if t == "table" then
+		if v.class == "Function" then return "function" end
+		if v.class == "Symbol" then return "symbol" end
+		return "object"
+	end
+	return "undefined"
+end
+function isObject(v) return type(v) == "table" and v ~= UNDEF and v ~= NULL and v.class ~= "Symbol" end
+function truthy(v)
+	if v == false or v == UNDEF or v == NULL or v == 0 or v == "" then return false end
+	if v ~= v then return false end
+	return true
+end
+
+function toPrimitive(v, hint)
+	if not isObject(v) then return v end
+	local tp = getFromObj(v, Sym.toPrimitive, v)
+	if tp ~= UNDEF then
+		local r = callFn(tp, v, {hint or "default"})
+		if not isObject(r) then return r end
+	end
+	local first, second = "valueOf", "toString"
+	if hint == "string" or (hint == nil and v.class == "Date") then first, second = "toString", "valueOf" end
+	for _, name in ipairs({first, second}) do
+		local f = getFromObj(v, name, v)
+		if type(f) == "table" and f.call then
+			local r = f.call(v, {})
+			if not isObject(r) then return r end
+		end
+	end
+	throwError("TypeError", "Cannot convert object to primitive value")
+end
+function toStr(v)
+	local t = type(v)
+	if t == "string" then return v end
+	if t == "number" then return numToStr(v) end
+	if t == "boolean" then return v and "true" or "false" end
+	if v == UNDEF then return "undefined" end
+	if v == NULL then return "null" end
+	if t == "table" then
+		if v.class == "Symbol" then throwError("TypeError", "Cannot convert a Symbol value to a string") end
+		return toStr(toPrimitive(v, "string"))
+	end
+	return tostring(v)
+end
+function toNum(v)
+	local t = type(v)
+	if t == "number" then return v end
+	if t == "string" then
+		local s = v:match("^%s*(.-)%s*$")
+		if s == "" then return 0 end
+		if find(s, "^0[xX]%x+$") then return tonumber(s) end
+		if find(s, "^[%+%-]?%d+%.?%d*[eE]?[%+%-]?%d*$") or find(s, "^[%+%-]?%.%d+[eE]?[%+%-]?%d*$") then
+			return tonumber(s) or (0 / 0)
+		end
+		if s == "Infinity" or s == "+Infinity" then return huge end
+		if s == "-Infinity" then return -huge end
+		return 0 / 0
+	end
+	if t == "boolean" then return v and 1 or 0 end
+	if v == UNDEF then return 0 / 0 end
+	if v == NULL then return 0 end
+	if t == "table" then
+		if v.class == "Symbol" then throwError("TypeError", "Cannot convert a Symbol value to a number") end
+		return toNum(toPrimitive(v, "number"))
+	end
+	return 0 / 0
+end
+function toKey(k)
+	local t = type(k)
+	if t == "string" then return k end
+	if t == "number" then return numToStr(k) end
+	if t == "table" and k.class == "Symbol" then return k end
+	return toStr(k)
+end
+local function toInt32(v)
+	local n = toNum(v)
+	if n ~= n or n == huge or n == -huge then return 0 end
+	n = (n >= 0 and floor(n) or -floor(-n)) % 4294967296
+	if n >= 2147483648 then n = n - 4294967296 end
+	return n
+end
+local function toSigned(n) if n >= 2147483648 then return n - 4294967296 end return n end
+
+-- ===== propiedades =====
+function setOwn(o, key, val, hidden)
+	local props = o.props
+	if props[key] == nil then
+		if not hidden and type(key) == "string" and byte(key, 1) ~= 35 then o.keys[#o.keys + 1] = key end
+	end
+	props[key] = val
+end
+local function ensureKey(o, key)
+	if type(key) ~= "string" then return end
+	if o.props[key] ~= nil then return end
+	local ks = o.keys
+	for i = 1, #ks do if ks[i] == key then return end end
+	ks[#ks + 1] = key
+end
+
+function getFromObj(obj, key, recv)
+	local o = obj
+	while o do
+		local cls = o.class
+		if cls == "Array" then
+			if key == "length" then return o.n end
+			if type(key) == "string" then
+				local b = byte(key, 1)
+				if b and b >= 48 and b <= 57 then
+					local idx = tonumber(key)
+					if idx and idx == floor(idx) then
+						local v = o.arr[idx + 1]
+						if v ~= nil then return v end
+					end
+				end
+			end
+		elseif o.lazyproto and key == "prototype" then
+			o.lazyproto = nil
+			local pr = rawObj(P.Object)
+			pr.props.constructor = o
+			o.props.prototype = pr
+			return pr
+		end
+		local v = o.props[key]
+		if v ~= nil then return v end
+		local g = o.getters and o.getters[key]
+		if g then return g.call(recv, {}) end
+		o = o.proto
+	end
+	return UNDEF
+end
+
+function getMember(o, key)
+	local t = type(o)
+	if t == "table" then
+		if o == UNDEF or o == NULL then
+			throwError("TypeError", "Cannot read properties of " .. (o == UNDEF and "undefined" or "null") .. " (reading '" .. keyStr(key) .. "')")
+		end
+		if o.class == "Symbol" then return getFromObj(P.Symbol, key, o) end
+		return getFromObj(o, key, o)
+	elseif t == "string" then
+		if key == "length" then return #o end
+		if type(key) == "string" then
+			local b = byte(key, 1)
+			if b and b >= 48 and b <= 57 then
+				local idx = tonumber(key)
+				if idx then
+					local ch = sub(o, idx + 1, idx + 1)
+					if ch ~= "" then return ch end
+					return UNDEF
+				end
+			end
+		end
+		return getFromObj(P.String, key, o)
+	elseif t == "number" then return getFromObj(P.Number, key, o)
+	elseif t == "boolean" then return getFromObj(P.Boolean, key, o) end
+	return UNDEF
+end
+
+local function setArrayLength(a, n)
+	n = floor(toNum(n))
+	if n ~= n or n < 0 then throwError("RangeError", "Invalid array length") end
+	if n > 20000000 then throwError("RangeError", "Invalid array length") end
+	if n < a.n then
+		for i = n + 1, a.n do a.arr[i] = nil end
+	else
+		for i = a.n + 1, n do a.arr[i] = UNDEF end
+	end
+	a.n = n
+end
+local function arraySet(a, idx, val)
+	if a.frozen then return end
+	local n = a.n
+	if idx >= n then
+		if idx - n > 20000000 then throwError("RangeError", "Invalid array length") end
+		for i = n + 1, idx do a.arr[i] = UNDEF end
+		a.n = idx + 1
+	end
+	a.arr[idx + 1] = val
+end
+
+function setMember(o, key, val)
+	if type(o) ~= "table" or o == UNDEF or o == NULL then
+		if o == UNDEF or o == NULL then
+			throwError("TypeError", "Cannot set properties of " .. toStr(o) .. " (setting '" .. keyStr(key) .. "')")
+		end
+		return val
+	end
+	if o.class == "Symbol" then return val end
+	if o.onset then
+		if o.onset(o, key, val) then return val end
+	end
+	if o.class == "Array" and type(key) == "string" then
+		if key == "length" then setArrayLength(o, val); return val end
+		local b = byte(key, 1)
+		if b and b >= 48 and b <= 57 then
+			local idx = tonumber(key)
+			if idx and idx >= 0 and idx == floor(idx) and numToStr(idx) == key then arraySet(o, idx, val); return val end
+		end
+	end
+	if o.props[key] ~= nil then
+		if not o.frozen then o.props[key] = val end
+		return val
+	end
+	local p = o
+	while p do
+		local s = p.setters and p.setters[key]
+		if s then s.call(o, {val}); return val end
+		if p.getters and p.getters[key] then return val end
+		if p.props[key] ~= nil then break end
+		p = p.proto
+	end
+	if o.frozen or o.noext then return val end
+	if o.class == "Function" and key == "prototype" then o.lazyproto = nil; o.props[key] = val; return val end
+	setOwn(o, key, val)
+	return val
+end
+
+local function deleteProp(o, key)
+	if not isObject(o) then return true end
+	if o.frozen or o.sealed then return false end
+	if o.class == "Array" and type(key) == "string" then
+		local idx = tonumber(key)
+		if idx and idx >= 0 and idx < o.n then o.arr[idx + 1] = UNDEF; return true end
+	end
+	if o.props[key] ~= nil then
+		o.props[key] = nil
+		local ks = o.keys
+		for i = 1, #ks do if ks[i] == key then table.remove(ks, i); break end end
+	end
+	if o.getters then o.getters[key] = nil end
+	if o.setters then o.setters[key] = nil end
+	return true
+end
+
+local function hasProperty(o, key)
+	if not isObject(o) then throwError("TypeError", "Cannot use 'in' operator to search for '" .. keyStr(key) .. "' in " .. toStr(o)) end
+	local p = o
+	while p do
+		if p.class == "Array" and type(key) == "string" then
+			if key == "length" then return true end
+			local idx = tonumber(key)
+			if idx and idx >= 0 and idx < p.n then return true end
+		end
+		if p.props[key] ~= nil then return true end
+		if (p.getters and p.getters[key]) or (p.setters and p.setters[key]) then return true end
+		p = p.proto
+	end
+	return false
+end
+
+local function ownKeys(o)
+	local res = {}
+	if o.class == "Array" then
+		for i = 0, o.n - 1 do res[#res + 1] = numToStr(i) end
+	end
+	local ints
+	local ks = o.keys
+	local others = {}
+	for i = 1, #ks do
+		local k = ks[i]
+		local b = byte(k, 1)
+		if b and b >= 48 and b <= 57 and find(k, "^%d+$") and (k == "0" or b ~= 48) then
+			ints = ints or {}
+			ints[#ints + 1] = k
+		else
+			others[#others + 1] = k
+		end
+	end
+	if ints then
+		table.sort(ints, function(a, b) return tonumber(a) < tonumber(b) end)
+		for i = 1, #ints do res[#res + 1] = ints[i] end
+	end
+	for i = 1, #others do res[#res + 1] = others[i] end
+	return res
+end
+
+-- ===== sentinela de ejecución =====
+local ops, opLimit, deadline = 0, 8000000, huge
+local depth, MAXDEPTH = 0, 380
+local brk = false
+function JS.setBudget(maxOps, seconds)
+	ops = 0
+	opLimit = maxOps or 8000000
+	deadline = os.clock() + (seconds or 10)
+	depth = 0
+end
+local function tick()
+	ops = ops + 1
+	if ops > opLimit then error({fatal = true, msg = "Límite de operaciones JS superado"}, 0) end
+	if ops % 4096 == 0 then
+		if os.clock() > deadline then error({fatal = true, msg = "Tiempo máximo de ejecución JS superado"}, 0) end
+		if ops % 40960 == 0 and JS.mainThread and corunning() == JS.mainThread and task and task.wait then task.wait() end
+	end
+end
+
+-- ===== llamadas =====
+function callFn(f, this, args)
+	if type(f) ~= "table" or not f.call then
+		throwError("TypeError", (type(f) == "table" and typeOf(f) or tostring(f)) .. " is not a function")
+	end
+	return f.call(this, args)
+end
+
+local function native(name, nargs, fn)
+	return {class = "Function", props = {name = name, length = nargs}, keys = {}, proto = P.Function, call = fn}
+end
+I.native = native
+
+local function describe(n)
+	if n.t == "Id" then return n.n
+	elseif n.t == "Mem" then
+		local o = describe(n.o)
+		if n.comp then return o .. "[...]" end
+		return o .. "." .. tostring(n.p)
+	elseif n.t == "This" then return "this"
+	elseif n.t == "Call" then return describe(n.f) .. "(...)" end
+	return "expression"
+end
+
+local function lookup(s, name)
+	repeat
+		local v = s.v[name]
+		if v ~= nil then return v end
+		s = s.p
+	until not s
+	return nil
+end
+local function declare(s, name, val, kind)
+	s.v[name] = val
+	if kind == "const" then
+		local c = s.c
+		if not c then c = {}; s.c = c end
+		c[name] = true
+	elseif s.c then s.c[name] = nil end
+end
+local function assignVar(s, name, val)
+	local sc = s
+	repeat
+		if sc.v[name] ~= nil then
+			if sc.c and sc.c[name] then throwError("TypeError", "Assignment to constant variable.") end
+			sc.v[name] = val
+			return
+		end
+		sc = sc.p
+	until not sc
+	globalScope.v[name] = val
+end
+
+-- ===== iteración =====
+function iterNext(val)
+	if type(val) == "table" and val.class == "Array" and not val.customIter then
+		local i = 0
+		return function()
+			if i < val.n then i = i + 1; return true, val.arr[i] end
+			return false
+		end
+	elseif type(val) == "string" then
+		local pos = 1
+		return function()
+			if pos > #val then return false end
+			local _, e = find(val, "^[\0-\127\194-\244][\128-\191]*", pos)
+			e = e or pos
+			local ch = sub(val, pos, e)
+			pos = e + 1
+			return true, ch
+		end
+	end
+	if val == UNDEF or val == NULL then throwError("TypeError", toStr(val) .. " is not iterable") end
+	local f = getMember(val, Sym.iterator)
+	if f == UNDEF then throwError("TypeError", (isObject(val) and "object" or toStr(val)) .. " is not iterable") end
+	local it = callFn(f, val, {})
+	local nx = getMember(it, "next")
+	return function()
+		local r = callFn(nx, it, {})
+		if not isObject(r) then throwError("TypeError", "Iterator result is not an object") end
+		if truthy(getMember(r, "done")) then return false end
+		return true, getMember(r, "value")
+	end, it
+end
+local function iterToList(val)
+	local list, n = {}, 0
+	local nextv = iterNext(val)
+	while true do
+		local has, x = nextv()
+		if not has then break end
+		n = n + 1
+		list[n] = x
+	end
+	return list, n
+end
+local function iterResult(v, done)
+	local o = newObj(P.Object)
+	setOwn(o, "value", v)
+	setOwn(o, "done", done)
+	return o
+end
+
+-- ===== generadores y async =====
+local YIELD, AWAIT = {}, {}
+local function yieldValue(v)
+	local sent, mode = coyield(YIELD, v)
+	if mode == "throw" then throw(sent) end
+	if mode == "return" then error({genret = true, v = sent}, 0) end
+	if sent == nil then return UNDEF end
+	return sent
+end
+local function awaitValue(v)
+	local val, isThrow = coyield(AWAIT, v)
+	if isThrow then throw(val) end
+	if val == nil then return UNDEF end
+	return val
+end
+I.awaitValue = awaitValue
+
+local function makeGenerator(bodyFn)
+	local gen = newObj(P.Generator)
+	gen.class = "Generator"
+	gen.co = cocreate(bodyFn)
+	return gen
+end
+function JS.genResume(gen, mode, val)
+	if gen.done then
+		if mode == "throw" then throw(val) end
+		return iterResult(mode == "return" and val or UNDEF, true)
+	end
+	if gen.running then throwError("TypeError", "Generator is already running") end
+	if mode == "return" and not gen.started then gen.done = true; return iterResult(val, true) end
+	if mode == "throw" and not gen.started then gen.done = true; throw(val) end
+	gen.running = true
+	local first = not gen.started
+	gen.started = true
+	local d = depth
+	local ok, tag, v
+	if first then ok, tag, v = coresume(gen.co) else ok, tag, v = coresume(gen.co, val, mode) end
+	depth = d
+	gen.running = false
+	if not ok then
+		gen.done = true
+		if type(tag) == "table" and tag.genret then return iterResult(tag.v, true) end
+		error(tag, 0)
+	end
+	if costatus(gen.co) == "dead" then
+		gen.done = true
+		if tag == nil then tag = UNDEF end
+		return iterResult(tag, true)
+	end
+	if v == nil then v = UNDEF end
+	return iterResult(v, false)
+end
+
+local function runAsync(bodyFn)
+	local promise, resolve, reject = JS.newPromise()
+	local co = cocreate(bodyFn)
+	local step
+	step = function(sendVal, isThrow)
+		local d = depth
+		local ok, tag, v = coresume(co, sendVal, isThrow)
+		depth = d
+		if not ok then
+			if type(tag) == "table" and tag.fatal then error(tag, 0) end
+			reject(errToJS(tag))
+			return
+		end
+		if costatus(co) == "dead" then
+			if tag == nil then tag = UNDEF end
+			resolve(tag)
+			return
+		end
+		if v == nil then v = UNDEF end
+		JS.promiseThen(JS.promiseResolve(v), function(val) step(val, false) end, function(err) step(err, true) end)
+	end
+	step()
+	return promise
+end
+I.runAsync = runAsync
+
+-- ===== funciones de usuario =====
+local E, X = {}, {}
+JS.E, JS.X = E, X
+function eval(n, s) return E[n.t](n, s) end
+function exec(n, s) return X[n.t](n, s) end
+
+local function makeArguments(args)
+	local list = {}
+	for i = 1, #args do list[i] = args[i] end
+	local a = newArray(list, #args)
+	a.proto = P.Object
+	a.isArgs = true
+	return a
+end
+
+local function nparams(node)
+	if node.len then return node.len end
+	local c = 0
+	for _, p in ipairs(node.params) do
+		if p.t == "Rest" or p.t == "AsgP" then break end
+		c = c + 1
+	end
+	node.len = c
+	return c
+end
+
+function makeFunction(node, scope, nameOverride)
+	local f = {class = "Function", props = {name = nameOverride or node.name or "", length = nparams(node)}, keys = {},
+		proto = P.Function, node = node, scope = scope}
+	if not node.arrow and not node.method and not node.async then f.lazyproto = true end
+	f.call = function(this, args) return (JS.callUser(f, this, args)) end
+	return f
+end
+I.makeFunction = makeFunction
+
+local function bindParams(params, args, sc, node)
+	local v = sc.v
+	if node.simple == nil then
+		local simple = true
+		for _, p in ipairs(params) do if p.t ~= "Id" then simple = false end end
+		node.simple = simple
+	end
+	if node.simple then
+		for i = 1, #params do
+			local a = args[i]
+			if a == nil then a = UNDEF end
+			v[params[i].n] = a
+		end
+		return
+	end
+	for i = 1, #params do
+		local pa = params[i]
+		if pa.t == "Rest" then
+			local arr, n = {}, 0
+			for j = i, #args do n = n + 1; arr[n] = args[j] end
+			bindPattern(pa.target, newArray(arr, n), sc, "let")
+			return
+		end
+		local a = args[i]
+		if a == nil then a = UNDEF end
+		if pa.t == "Id" then v[pa.n] = a else bindPattern(pa, a, sc, "let") end
+	end
+end
+
+local function runBody(node, sc)
+	if node.expr then return eval(node.body, sc) end
+	local body = node.body
+	local fns = body.fns
+	if fns then
+		for i = 1, #fns do
+			local fd = fns[i]
+			local fn = makeFunction(fd.fn, sc, fd.name)
+			sc.v[fd.name] = fn
+		end
+	end
+	for i = 1, #body do
+		local st = body[i]
+		local sig, val = X[st.t](st, sc)
+		if sig == "ret" then return val end
+	end
+	return UNDEF
+end
+
+function JS.callUser(f, this, args, newTarget)
+	local node = f.node
+	depth = depth + 1
+	if depth > MAXDEPTH then depth = depth - 1; throwError("RangeError", "Maximum call stack size exceeded") end
+	tick()
+	local sc = {v = {}, p = f.scope}
+	local v = sc.v
+	if not node.arrow then
+		if (this == UNDEF or this == NULL) and not node.strict then this = globalObj end
+		if this ~= nil then v["this"] = this end
+		v["%func"] = f
+		if newTarget then v["%nt"] = newTarget end
+		if f.home then v["%home"] = f.home end
+		if node.usesArgs then v.arguments = makeArguments(args) end
+	end
+	local vn = node.varNames
+	if node.gen then
+		depth = depth - 1
+		return makeGenerator(function()
+			bindParams(node.params, args, sc, node)
+			for i = 1, #vn do if v[vn[i]] == nil then v[vn[i]] = UNDEF end end
+			return runBody(node, sc)
+		end)
+	elseif node.async then
+		depth = depth - 1
+		return runAsync(function()
+			bindParams(node.params, args, sc, node)
+			for i = 1, #vn do if v[vn[i]] == nil then v[vn[i]] = UNDEF end end
+			return runBody(node, sc)
+		end)
+	end
+	bindParams(node.params, args, sc, node)
+	for i = 1, #vn do if v[vn[i]] == nil then v[vn[i]] = UNDEF end end
+	local result = runBody(node, sc)
+	depth = depth - 1
+	return result, sc
+end
+
+local function runFields(f, obj)
+	local fields = f.fields
+	if not fields then return end
+	for i = 1, #fields do
+		local fd = fields[i]
+		local fs = {v = {}, p = f.scope}
+		fs.v["this"] = obj
+		fs.v["%home"] = f.home
+		local val = UNDEF
+		if fd.init then
+			val = eval(fd.init, fs)
+			if type(val) == "table" and val.class == "Function" and val.props.name == "" and type(fd.key) == "string" and (fd.init.t == "Fn" or fd.init.t == "Class") then
+				val.props.name = fd.key
+			end
+		end
+		setOwn(obj, fd.key, val)
+	end
+end
+
+function construct(f, args, newTarget)
+	newTarget = newTarget or f
+	if type(f) ~= "table" or not (f.call or f.construct) then
+		throwError("TypeError", "value is not a constructor")
+	end
+	if f.construct then return f.construct(args, newTarget) end
+	if f.defaultCtor then
+		if f.derived then
+			local obj = construct(f.proto, args, newTarget)
+			runFields(f, obj)
+			return obj
+		end
+		local pr = getMember(newTarget, "prototype")
+		local obj = newObj(isObject(pr) and pr or P.Object)
+		runFields(f, obj)
+		return obj
+	end
+	local node = f.node
+	if not node or node.arrow or node.method then throwError("TypeError", (f.props.name or "value") .. " is not a constructor") end
+	if f.derived then
+		local res, sc = JS.callUser(f, nil, args, newTarget)
+		if isObject(res) then return res end
+		local t = sc.v["this"]
+		if t == nil then throwError("ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor") end
+		return t
+	end
+	local pr = getMember(newTarget, "prototype")
+	local obj = newObj(isObject(pr) and pr or P.Object)
+	if f.isClass then runFields(f, obj) end
+	local res = JS.callUser(f, obj, args, newTarget)
+	if isObject(res) then return res end
+	return obj
+end
+I.construct = construct
+
+local function evalClass(node, scope)
+	local cs = {v = {}, p = scope}
+	local parent
+	local protoParent, ctorParent = P.Object, P.Function
+	if node.super then
+		parent = eval(node.super, scope)
+		if parent == NULL then protoParent = nil
+		elseif type(parent) ~= "table" or not (parent.call or parent.construct) then
+			throwError("TypeError", "Class extends value is not a constructor or null")
+		else
+			local pp = getMember(parent, "prototype")
+			protoParent = isObject(pp) and pp or nil
+			ctorParent = parent
+		end
+	end
+	local proto = rawObj(protoParent)
+	local F
+	if node.ctor then
+		F = makeFunction(node.ctor, cs, node.name or "")
+		F.call = function() throwError("TypeError", "Class constructor " .. (node.name or "") .. " cannot be invoked without 'new'") end
+	else
+		F = {class = "Function", props = {name = node.name or "", length = 0}, keys = {}, proto = P.Function, scope = cs, defaultCtor = true}
+		F.call = function() throwError("TypeError", "Class constructor " .. (node.name or "") .. " cannot be invoked without 'new'") end
+	end
+	F.proto = ctorParent
+	F.isClass = true
+	F.derived = parent ~= nil and parent ~= NULL
+	F.home = proto
+	F.lazyproto = nil
+	F.props.prototype = proto
+	proto.props.constructor = F
+	if node.name then cs.v[node.name] = F end
+	local statics = {}
+	for _, m in ipairs(node.members) do
+		local key
+		if m.kind ~= "static_block" then
+			if m.computed then key = toKey(eval(m.k, cs)) else key = m.k end
+		end
+		local target = m.static and F or proto
+		if m.kind == "method" then
+			local fn = makeFunction(m.v, cs, type(key) == "string" and key or "")
+			fn.home = target
+			target.props[key] = fn
+		elseif m.kind == "get" or m.kind == "set" then
+			local fn = makeFunction(m.v, cs, type(key) == "string" and key or "")
+			fn.home = target
+			local tbl = m.kind == "get" and "getters" or "setters"
+			target[tbl] = target[tbl] or {}
+			target[tbl][key] = fn
+		elseif m.kind == "field" then
+			if m.static then statics[#statics + 1] = {key = key, init = m.init}
+			else
+				F.fields = F.fields or {}
+				F.fields[#F.fields + 1] = {key = key, init = m.init}
+			end
+		elseif m.kind == "static_block" then
+			statics[#statics + 1] = {block = m.v}
+		end
+	end
+	for _, st in ipairs(statics) do
+		local ss = {v = {}, p = cs}
+		ss.v["this"] = F
+		ss.v["%home"] = F
+		if st.block then
+			local bf = makeFunction(st.block, cs, "")
+			bf.home = F
+			JS.callUser(bf, F, {})
+		else
+			local val = UNDEF
+			if st.init then val = eval(st.init, ss) end
+			setOwn(F, st.key, val)
+		end
+	end
+	return F
+end
+
+-- ===== patrones =====
+function bindPattern(pat, val, scope, mode)
+	local t = pat.t
+	if t == "Id" then
+		if mode == "assign" or mode == "var" then assignVar(scope, pat.n, val)
+		else declare(scope, pat.n, val, mode) end
+	elseif t == "Mem" then
+		local o = eval(pat.o, scope)
+		local k
+		if pat.comp then k = toKey(eval(pat.p, scope)) else k = pat.p end
+		setMember(o, k, val)
+	elseif t == "AsgP" then
+		if val == UNDEF then val = eval(pat.def, scope) end
+		bindPattern(pat.target, val, scope, mode)
+	elseif t == "ArrP" then
+		if val == UNDEF or val == NULL then throwError("TypeError", toStr(val) .. " is not iterable") end
+		local nextv = iterNext(val)
+		local done = false
+		for i = 1, #pat.els do
+			local el = pat.els[i]
+			if el == false then
+				if not done then
+					local has = nextv()
+					if not has then done = true end
+				end
+			elseif el.t == "Rest" then
+				local arr, n = {}, 0
+				while not done do
+					local has, x = nextv()
+					if not has then done = true else n = n + 1; arr[n] = x end
+				end
+				bindPattern(el.target, newArray(arr, n), scope, mode)
+			else
+				local x = UNDEF
+				if not done then
+					local has, y = nextv()
+					if has then x = y else done = true end
+				end
+				bindPattern(el, x, scope, mode)
+			end
+		end
+	elseif t == "ObjP" then
+		if val == UNDEF or val == NULL then
+			throwError("TypeError", "Cannot destructure '" .. toStr(val) .. "' as it is " .. toStr(val) .. ".")
+		end
+		local used = {}
+		for _, p in ipairs(pat.props) do
+			local key
+			if p.computed then key = toKey(eval(p.k, scope)) else key = p.k end
+			used[key] = true
+			bindPattern(p.v, getMember(val, key), scope, mode)
+		end
+		if pat.rest then
+			local rest = newObj()
+			if isObject(val) then
+				for _, k in ipairs(ownKeys(val)) do
+					if not used[k] then setOwn(rest, k, getMember(val, k)) end
+				end
+			end
+			bindPattern(pat.rest, rest, scope, mode)
+		end
+	end
+end
+
+-- ===== operadores =====
+local function add(a, b)
+	local ta, tb = type(a), type(b)
+	if ta == "number" and tb == "number" then return a + b end
+	if ta == "string" and tb == "string" then return a .. b end
+	a = toPrimitive(a); b = toPrimitive(b)
+	if type(a) == "string" or type(b) == "string" then return toStr(a) .. toStr(b) end
+	return toNum(a) + toNum(b)
+end
+local function looseEq(a, b)
+	if a == b then return true end
+	local an, bn = (a == UNDEF or a == NULL), (b == UNDEF or b == NULL)
+	if an or bn then return an and bn end
+	local ta, tb = type(a), type(b)
+	if ta == "table" and tb == "table" then return false end
+	if ta == "table" then return looseEq(toPrimitive(a), b) end
+	if tb == "table" then return looseEq(a, toPrimitive(b)) end
+	if ta == tb and ta ~= "number" then return false end
+	return toNum(a) == toNum(b)
+end
+local function cmp(a, b, mode)
+	if type(a) ~= "number" or type(b) ~= "number" then
+		a = toPrimitive(a, "number"); b = toPrimitive(b, "number")
+		if type(a) ~= "string" or type(b) ~= "string" then a = toNum(a); b = toNum(b) end
+	end
+	if mode == "<" then return a < b elseif mode == ">" then return a > b elseif mode == "<=" then return a <= b end
+	return a >= b
+end
+local function instanceOf(v, C)
+	if not isObject(C) then throwError("TypeError", "Right-hand side of 'instanceof' is not callable") end
+	local hi = getFromObj(C, Sym.hasInstance, C)
+	if hi ~= UNDEF then return truthy(callFn(hi, C, {v})) end
+	if not C.call and not C.construct then throwError("TypeError", "Right-hand side of 'instanceof' is not callable") end
+	if not isObject(v) then return false end
+	local pr = getMember(C, "prototype")
+	local o = v.proto
+	while o do
+		if o == pr then return true end
+		o = o.proto
+	end
+	return false
+end
+local bit32 = bit32
+local BIN = {
+	["+"] = add,
+	["-"] = function(a, b) if type(a) == "number" and type(b) == "number" then return a - b end return toNum(a) - toNum(b) end,
+	["*"] = function(a, b) if type(a) == "number" and type(b) == "number" then return a * b end return toNum(a) * toNum(b) end,
+	["/"] = function(a, b) return toNum(a) / toNum(b) end,
+	["%"] = function(a, b)
+		a, b = toNum(a), toNum(b)
+		if b == 0 or a ~= a or b ~= b or a == huge or a == -huge then return 0 / 0 end
+		if b == huge or b == -huge then return a end
+		return fmod(a, b)
+	end,
+	["**"] = function(a, b) return toNum(a) ^ toNum(b) end,
+	["=="] = looseEq,
+	["!="] = function(a, b) return not looseEq(a, b) end,
+	["==="] = function(a, b) return a == b end,
+	["!=="] = function(a, b) return a ~= b end,
+	["<"] = function(a, b) return cmp(a, b, "<") end,
+	[">"] = function(a, b) return cmp(a, b, ">") end,
+	["<="] = function(a, b) return cmp(a, b, "<=") end,
+	[">="] = function(a, b) return cmp(a, b, ">=") end,
+	["&"] = function(a, b) return toSigned(bit32.band(toInt32(a), toInt32(b))) end,
+	["|"] = function(a, b) return toSigned(bit32.bor(toInt32(a), toInt32(b))) end,
+	["^"] = function(a, b) return toSigned(bit32.bxor(toInt32(a), toInt32(b))) end,
+	["<<"] = function(a, b) return toSigned(bit32.lshift(toInt32(a), toInt32(b) % 32)) end,
+	[">>"] = function(a, b) return toSigned(bit32.arshift(toInt32(a), toInt32(b) % 32)) end,
+	[">>>"] = function(a, b) return bit32.rshift(toInt32(a), toInt32(b) % 32) end,
+	["instanceof"] = instanceOf,
+	["in"] = function(a, b) return hasProperty(b, toKey(a)) end,
+}
+I.BIN = BIN
+
+-- ===== evaluación de expresiones =====
+E.Num = function(n) return n.v end
+E.Str = function(n) return n.v end
+E.Bool = function(n) return n.v end
+E.Null = function() return NULL end
+E.Id = function(n, s)
+	local name = n.n
+	local sc = s
+	repeat
+		local v = sc.v[name]
+		if v ~= nil then return v end
+		sc = sc.p
+	until not sc
+	if name == "undefined" then return UNDEF end
+	throwError("ReferenceError", name .. " is not defined")
+end
+E.This = function(n, s)
+	local sc = s
+	repeat
+		local v = sc.v["this"]
+		if v ~= nil then return v end
+		sc = sc.p
+	until not sc
+	throwError("ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+end
+E.NewTarget = function(n, s) return lookup(s, "%nt") or UNDEF end
+E.ImportMeta = function(n, s)
+	local m = lookup(s, "%meta")
+	if m then return m end
+	return newObj()
+end
+E.ImportCall = function(n, s)
+	local spec = toStr(eval(n.e, s))
+	local base = lookup(s, "%url") or JS.baseUrl or ""
+	return JS.esm.dynamicImport(spec, base)
+end
+E.Tpl = function(n, s)
+	local out = {n.quasis[1]}
+	for i = 1, #n.exprs do
+		out[#out + 1] = toStr(eval(n.exprs[i], s))
+		out[#out + 1] = n.quasis[i + 1]
+	end
+	return concat(out)
+end
+E.TTpl = function(n, s)
+	local this, f = UNDEF, nil
+	if n.tag.t == "Mem" and n.tag.o.t ~= "Super" then
+		this = eval(n.tag.o, s)
+		f = getMember(this, n.tag.comp and toKey(eval(n.tag.p, s)) or n.tag.p)
+	else f = eval(n.tag, s) end
+	if not n.cache then
+		local strs, raws = {}, {}
+		for i, q in ipairs(n.quasis) do strs[i] = q; raws[i] = n.raws[i] end
+		local sa = newArray(strs, #strs)
+		setOwn(sa, "raw", newArray(raws, #raws), true)
+		n.cache = sa
+	end
+	local args = {n.cache}
+	for i = 1, #n.exprs do args[i + 1] = eval(n.exprs[i], s) end
+	return callFn(f, this, args)
+end
+E.Regex = function(n) return JS.newRegExp(n.p, n.f) end
+E.Arr = function(n, s)
+	local arr, c = {}, 0
+	local els = n.els
+	for i = 1, #els do
+		local e = els[i]
+		if e == false then c = c + 1; arr[c] = UNDEF
+		elseif e.t == "Spread" then
+			local nextv = iterNext(eval(e.e, s))
+			while true do
+				local has, x = nextv()
+				if not has then break end
+				c = c + 1; arr[c] = x
+			end
+		else c = c + 1; arr[c] = eval(e, s) end
+	end
+	return newArray(arr, c)
+end
+local function copySpread(o, src)
+	if src == UNDEF or src == NULL then return end
+	if type(src) == "string" then
+		local i = 0
+		for _, ch in ipairs(iterToList(src)) do setOwn(o, numToStr(i), ch); i = i + 1 end
+	elseif isObject(src) then
+		for _, k in ipairs(ownKeys(src)) do setOwn(o, k, getMember(src, k)) end
+	end
+end
+E.Obj = function(n, s)
+	local o = newObj()
+	for _, pr in ipairs(n.props) do
+		local kind = pr.kind
+		if kind == "spread" then copySpread(o, eval(pr.v, s))
+		else
+			local key
+			if pr.computed then key = toKey(eval(pr.k, s)) else key = pr.k end
+			if kind == "init" then
+				local node = pr.v
+				local v
+				if node.t == "Fn" then
+					v = makeFunction(node, s, type(key) == "string" and key or "")
+					if pr.method then v.home = o end
+				else v = eval(node, s) end
+				if key == "__proto__" and not pr.computed and not pr.method then
+					if isObject(v) then o.proto = v elseif v == NULL then o.proto = nil end
+				else setOwn(o, key, v) end
+			else
+				local fn = makeFunction(pr.v, s, type(key) == "string" and key or "")
+				fn.home = o
+				local tbl = kind == "get" and "getters" or "setters"
+				o[tbl] = o[tbl] or {}
+				o[tbl][key] = fn
+				ensureKey(o, key)
+			end
+		end
+	end
+	return o
+end
+E.Fn = function(n, s)
+	if n.name ~= "" and not n.arrow and not n.method then
+		local fs = {v = {}, p = s}
+		local f = makeFunction(n, fs)
+		fs.v[n.name] = f
+		return f
+	end
+	return makeFunction(n, s)
+end
+E.Class = function(n, s) return evalClass(n, s) end
+E.Seq = function(n, s)
+	local v = UNDEF
+	for i = 1, #n.es do v = eval(n.es[i], s) end
+	return v
+end
+E.Cond = function(n, s)
+	if truthy(eval(n.c, s)) then return eval(n.a, s) end
+	return eval(n.b, s)
+end
+E.Log = function(n, s)
+	local l = eval(n.l, s)
+	local op = n.op
+	if op == "&&" then
+		if truthy(l) then return eval(n.r, s) end
+		return l
+	elseif op == "||" then
+		if truthy(l) then return l end
+		return eval(n.r, s)
+	end
+	if l == UNDEF or l == NULL then return eval(n.r, s) end
+	return l
+end
+E.Bin = function(n, s)
+	local a = eval(n.l, s)
+	local b = eval(n.r, s)
+	return BIN[n.op](a, b)
+end
+E.Un = function(n, s)
+	local op = n.op
+	if op == "typeof" then
+		if n.e.t == "Id" then
+			local v = lookup(s, n.e.n)
+			if v == nil then return "undefined" end
+			return typeOf(v)
+		end
+		return typeOf(eval(n.e, s))
+	elseif op == "delete" then
+		local e = n.e
+		if e.t == "Mem" then
+			local o = eval(e.o, s)
+			local k
+			if e.comp then k = toKey(eval(e.p, s)) else k = e.p end
+			return deleteProp(o, k)
+		end
+		return true
+	end
+	local v = eval(n.e, s)
+	if op == "!" then return not truthy(v)
+	elseif op == "-" then
+		if type(v) == "number" then return -v end
+		return -toNum(v)
+	elseif op == "+" then return toNum(v)
+	elseif op == "~" then return toSigned(bit32.bnot(toInt32(v)))
+	end
+	return UNDEF -- void
+end
+E.Await = function(n, s) return awaitValue(eval(n.e, s)) end
+E.Yield = function(n, s)
+	local val = UNDEF
+	if n.e then val = eval(n.e, s) end
+	if n.deleg then
+		local nextv = iterNext(val)
+		while true do
+			local has, x = nextv()
+			if not has then break end
+			yieldValue(x)
+		end
+		return UNDEF
+	end
+	return yieldValue(val)
+end
+E.Spread = function(n, s) return eval(n.e, s) end
+
+local function superBase(s)
+	local home = lookup(s, "%home")
+	if not home then throwError("SyntaxError", "'super' keyword unexpected here") end
+	return home.proto
+end
+E.Mem = function(n, s)
+	local o
+	if n.o.t == "Super" then
+		local key
+		if n.comp then key = toKey(eval(n.p, s)) else key = n.p end
+		local base = superBase(s)
+		if not base then return UNDEF end
+		return getFromObj(base, key, E.This(nil, s))
+	end
+	o = eval(n.o, s)
+	if brk then return UNDEF end
+	if n.opt and (o == UNDEF or o == NULL) then brk = true; return UNDEF end
+	if n.comp then
+		local k = eval(n.p, s)
+		if type(k) == "number" and type(o) == "table" and o.class == "Array" then
+			local v = o.arr[k + 1]
+			if v ~= nil then return v end
+		end
+		return getMember(o, toKey(k))
+	end
+	return getMember(o, n.p)
+end
+E.Chain = function(n, s)
+	local v = eval(n.e, s)
+	brk = false
+	return v
+end
+local function evalArgs(list, s)
+	local args, c = {}, 0
+	for i = 1, #list do
+		local a = list[i]
+		if a.t == "Spread" then
+			local nextv = iterNext(eval(a.e, s))
+			while true do
+				local has, x = nextv()
+				if not has then break end
+				c = c + 1; args[c] = x
+			end
+		else
+			c = c + 1
+			args[c] = eval(a, s)
+		end
+	end
+	return args
+end
+local function superCall(n, s)
+	local f = lookup(s, "%func")
+	local nt = lookup(s, "%nt")
+	if not f then throwError("SyntaxError", "'super' keyword unexpected here") end
+	local args = evalArgs(n.args, s)
+	local obj = construct(f.proto, args, nt or f)
+	local sc = s
+	while sc and sc.v["%func"] == nil do sc = sc.p end
+	if sc.v["this"] ~= nil then throwError("ReferenceError", "Super constructor may only be called once") end
+	sc.v["this"] = obj
+	runFields(f, obj)
+	return UNDEF
+end
+E.Call = function(n, s)
+	local fnode = n.f
+	local this, f = UNDEF, nil
+	local ft = fnode.t
+	if ft == "Mem" then
+		if fnode.o.t == "Super" then
+			local key
+			if fnode.comp then key = toKey(eval(fnode.p, s)) else key = fnode.p end
+			this = E.This(nil, s)
+			local base = superBase(s)
+			f = base and getFromObj(base, key, this) or UNDEF
+		else
+			local o = eval(fnode.o, s)
+			if brk then return UNDEF end
+			if fnode.opt and (o == UNDEF or o == NULL) then brk = true; return UNDEF end
+			local k
+			if fnode.comp then k = toKey(eval(fnode.p, s)) else k = fnode.p end
+			f = getMember(o, k)
+			this = o
+		end
+	elseif ft == "Super" then
+		return superCall(n, s)
+	else
+		f = eval(fnode, s)
+		if brk then return UNDEF end
+	end
+	if n.opt and (f == UNDEF or f == NULL) then brk = true; return UNDEF end
+	local args = evalArgs(n.args, s)
+	if type(f) ~= "table" or not f.call then
+		throwError("TypeError", describe(fnode) .. " is not a function")
+	end
+	return f.call(this, args)
+end
+E.New = function(n, s)
+	local f = eval(n.f, s)
+	local args = evalArgs(n.args, s)
+	if type(f) ~= "table" or not (f.call or f.construct) then
+		throwError("TypeError", describe(n.f) .. " is not a constructor")
+	end
+	tick()
+	return construct(f, args)
+end
+
+local function getVar(s, name)
+	local v = lookup(s, name)
+	if v == nil then throwError("ReferenceError", name .. " is not defined") end
+	return v
+end
+E.Upd = function(n, s)
+	local e = n.e
+	local delta = n.op == "++" and 1 or -1
+	if e.t == "Id" then
+		local old = toNum(getVar(s, e.n))
+		assignVar(s, e.n, old + delta)
+		if n.prefix then return old + delta end
+		return old
+	elseif e.t == "Mem" then
+		local o = eval(e.o, s)
+		local k
+		if e.comp then k = toKey(eval(e.p, s)) else k = e.p end
+		local old = toNum(getMember(o, k))
+		setMember(o, k, old + delta)
+		if n.prefix then return old + delta end
+		return old
+	end
+	throwError("SyntaxError", "Invalid left-hand side expression in postfix operation")
+end
+E.Asg = function(n, s)
+	local l, op = n.l, n.op
+	local lt = l.t
+	if op == "=" then
+		if lt == "Id" then
+			local v = eval(n.r, s)
+			if type(v) == "table" and v.class == "Function" and v.props.name == "" and (n.r.t == "Fn" or n.r.t == "Class") then v.props.name = l.n end
+			assignVar(s, l.n, v)
+			return v
+		elseif lt == "Mem" then
+			local o, k
+			if l.o.t == "Super" then o = E.This(nil, s) else o = eval(l.o, s) end
+			if l.comp then k = toKey(eval(l.p, s)) else k = l.p end
+			local v = eval(n.r, s)
+			setMember(o, k, v)
+			return v
+		end
+		local v = eval(n.r, s)
+		bindPattern(l, v, s, "assign")
+		return v
+	end
+	local cur, o, k
+	if lt == "Id" then cur = getVar(s, l.n)
+	else
+		o = eval(l.o, s)
+		if l.comp then k = toKey(eval(l.p, s)) else k = l.p end
+		cur = getMember(o, k)
+	end
+	local v
+	if op == "&&=" then
+		if not truthy(cur) then return cur end
+		v = eval(n.r, s)
+	elseif op == "||=" then
+		if truthy(cur) then return cur end
+		v = eval(n.r, s)
+	elseif op == "??=" then
+		if cur ~= UNDEF and cur ~= NULL then return cur end
+		v = eval(n.r, s)
+	else
+		v = BIN[sub(op, 1, #op - 1)](cur, eval(n.r, s))
+	end
+	if lt == "Id" then assignVar(s, l.n, v) else setMember(o, k, v) end
+	return v
+end
+
+-- ===== sentencias =====
+X.Expr = function(n, s) eval(n.e, s) end
+X.Empty = function() end
+X.Var = function(n, s)
+	local kind = n.kind
+	for i = 1, #n.decls do
+		local d = n.decls[i]
+		local tgt = d.target
+		if d.init then
+			local v = eval(d.init, s)
+			if tgt.t == "Id" then
+				if type(v) == "table" and v.class == "Function" and v.props.name == "" and (d.init.t == "Fn" or d.init.t == "Class") then v.props.name = tgt.n end
+				if kind == "var" then assignVar(s, tgt.n, v) else declare(s, tgt.n, v, kind) end
+			else
+				bindPattern(tgt, v, s, kind)
+			end
+		elseif kind ~= "var" and tgt.t == "Id" then
+			declare(s, tgt.n, UNDEF, kind)
+		end
+	end
+end
+X.FnDecl = function(n, s)
+	local cur = s.v[n.name]
+	if type(cur) == "table" and cur.node == n.fn then return end
+	s.v[n.name] = makeFunction(n.fn, s, n.name)
+end
+X.ClassDecl = function(n, s) declare(s, n.cls.name, evalClass(n.cls, s), "let") end
+X.Ret = function(n, s)
+	if n.e then return "ret", eval(n.e, s) end
+	return "ret", UNDEF
+end
+X.Thr = function(n, s) throw(eval(n.e, s)) end
+X.Brk = function(n) return "brk", n.label end
+X.Cont = function(n) return "cont", n.label end
+X.If = function(n, s)
+	if truthy(eval(n.c, s)) then return exec(n.a, s) end
+	if n.b then return exec(n.b, s) end
+end
+X.Block = function(n, s)
+	local sc = s
+	local body = n.body
+	if n.scoped then
+		sc = {v = {}, p = s}
+		local fns = body.fns
+		if fns then
+			for i = 1, #fns do
+				local fd = fns[i]
+				sc.v[fd.name] = makeFunction(fd.fn, sc, fd.name)
+			end
+		end
+	end
+	for i = 1, #body do
+		local st = body[i]
+		local sig, val = X[st.t](st, sc)
+		if sig then return sig, val end
+	end
+end
+X.Label = function(n, s)
+	local sig, val = exec(n.body, s)
+	if sig == "brk" and val == n.label then return end
+	return sig, val
+end
+local function loopAction(sig, val, label)
+	if sig == "brk" then
+		if val == nil or val == label then return 1 end
+		return 2
+	elseif sig == "cont" then
+		if val == nil or val == label then return 0 end
+		return 2
+	end
+	return 2
+end
+X.While = function(n, s)
+	while truthy(eval(n.test, s)) do
+		tick()
+		local sig, val = exec(n.body, s)
+		if sig then
+			local a = loopAction(sig, val, n.label)
+			if a == 1 then break elseif a == 2 then return sig, val end
+		end
+	end
+end
+X.DoWhile = function(n, s)
+	repeat
+		tick()
+		local sig, val = exec(n.body, s)
+		if sig then
+			local a = loopAction(sig, val, n.label)
+			if a == 1 then break elseif a == 2 then return sig, val end
+		end
+	until not truthy(eval(n.test, s))
+end
+X.For = function(n, s)
+	local ls = s
+	local perIter = false
+	if n.init then
+		if n.init.t == "Var" and n.init.kind ~= "var" then
+			ls = {v = {}, p = s}
+			perIter = n.init.kind == "let"
+		end
+		exec(n.init, ls)
+	end
+	while true do
+		if n.test and not truthy(eval(n.test, ls)) then break end
+		tick()
+		local sig, val = exec(n.body, ls)
+		if sig then
+			local a = loopAction(sig, val, n.label)
+			if a == 1 then break elseif a == 2 then return sig, val end
+		end
+		if perIter then
+			local ns = {v = {}, p = s}
+			for k, vv in pairs(ls.v) do ns.v[k] = vv end
+			ls = ns
+		end
+		if n.update then eval(n.update, ls) end
+	end
+end
+local function bindLoopVar(n, val, s)
+	local left = n.left
+	if left.t == "Var" then
+		local ls = {v = {}, p = s}
+		local tgt = left.decls[1].target
+		if left.kind == "var" then bindPattern(tgt, val, s, "var"); return s end
+		bindPattern(tgt, val, ls, left.kind)
+		return ls
+	end
+	bindPattern(left, val, s, "assign")
+	return s
+end
+X.ForOf = function(n, s)
+	local iterable = eval(n.right, s)
+	local nextv, it
+	local isAsync = false
+	if n.await and isObject(iterable) then
+		local af = getFromObj(iterable, Sym.asyncIterator, iterable)
+		if af ~= UNDEF then
+			isAsync = true
+			local ai = callFn(af, iterable, {})
+			local nx = getMember(ai, "next")
+			it = ai
+			nextv = function()
+				local r = awaitValue(callFn(nx, ai, {}))
+				if truthy(getMember(r, "done")) then return false end
+				return true, getMember(r, "value")
+			end
+		end
+	end
+	if not nextv then nextv, it = iterNext(iterable) end
+	while true do
+		local has, val = nextv()
+		if not has then break end
+		if n.await and not isAsync then val = awaitValue(val) end
+		tick()
+		local ls = bindLoopVar(n, val, s)
+		local sig, v = exec(n.body, ls)
+		if sig then
+			local a = loopAction(sig, v, n.label)
+			if a ~= 0 then
+				if it then
+					local rf = getMember(it, "return")
+					if rf ~= UNDEF then pcall(callFn, rf, it, {}) end
+				end
+				if a == 1 then break end
+				return sig, v
+			end
+		end
+	end
+end
+X.ForIn = function(n, s)
+	local obj = eval(n.right, s)
+	if obj == UNDEF or obj == NULL then return end
+	local keys, seen = {}, {}
+	if type(obj) == "string" then
+		for i = 0, #obj - 1 do keys[#keys + 1] = numToStr(i) end
+	elseif isObject(obj) then
+		local o = obj
+		while o do
+			for _, k in ipairs(ownKeys(o)) do
+				if not seen[k] then seen[k] = true; keys[#keys + 1] = k end
+			end
+			o = o.proto
+		end
+	end
+	for _, k in ipairs(keys) do
+		tick()
+		local ls = bindLoopVar(n, k, s)
+		local sig, v = exec(n.body, ls)
+		if sig then
+			local a = loopAction(sig, v, n.label)
+			if a == 1 then break elseif a == 2 then return sig, v end
+		end
+	end
+end
+X.Switch = function(n, s)
+	local d = eval(n.d, s)
+	local sc = {v = {}, p = s}
+	local start
+	for i, c in ipairs(n.cases) do
+		if not c.default and eval(c.test, sc) == d then start = i; break end
+	end
+	if not start then
+		for i, c in ipairs(n.cases) do if c.default then start = i; break end end
+	end
+	if not start then return end
+	for i = start, #n.cases do
+		local body = n.cases[i].body
+		for j = 1, #body do
+			local st = body[j]
+			local sig, val = X[st.t](st, sc)
+			if sig then
+				if sig == "brk" and val == nil then return end
+				return sig, val
+			end
+		end
+	end
+end
+X.Try = function(n, s)
+	local d0 = depth
+	local ok, sig, val = pcall(exec, n.block, s)
+	if not ok then
+		depth = d0
+		local err = sig
+		local catchable = n.handler and not (type(err) == "table" and (err.fatal or err.genret))
+		if catchable then
+			local jv = errToJS(err)
+			local cs = {v = {}, p = s}
+			if n.param then bindPattern(n.param, jv, cs, "let") end
+			if n.finalizer then
+				ok, sig, val = pcall(exec, n.handler, cs)
+				if not ok then depth = d0 end
+			else
+				return exec(n.handler, cs)
+			end
+		end
+	end
+	if n.finalizer then
+		local fs, fv = exec(n.finalizer, s)
+		if fs then return fs, fv end
+	end
+	if not ok then error(sig, 0) end
+	return sig, val
+end
+
+-- ===== ejecución de programas =====
+function JS.execProgram(ast, scope)
+	local vn = ast.varNames
+	for i = 1, #vn do if scope.v[vn[i]] == nil then scope.v[vn[i]] = UNDEF end end
+	local body = ast.body
+	local fns = body.fns
+	if fns then
+		for i = 1, #fns do
+			local fd = fns[i]
+			scope.v[fd.name] = makeFunction(fd.fn, scope, fd.name)
+		end
+	end
+	for i = 1, #body do
+		local st = body[i]
+		local sig, val = X[st.t](st, scope)
+		if sig == "ret" then return val end
+	end
+	return UNDEF
+end
+
+-- ejecuta código como <script> clásico en el scope global. Devuelve ok, errorMsg
+function JS.runScript(code, url)
+	local ok, err = pcall(function()
+		local ast = JS.parse(code)
+		local scope = globalScope
+		JS.baseUrl = url or JS.baseUrl
+		JS.execProgram(ast, scope)
+	end)
+	if ok then return true end
+	if type(err) == "table" then
+		if err.fatal then return false, err.msg, true end
+		if err.jsthrow then return false, JS.errorMessage(err.v) end
+	end
+	return false, tostring(err)
+end
+function JS.errorMessage(v)
+	if isObject(v) then
+		local m = getFromObj(v, "message", v)
+		local n = getFromObj(v, "name", v)
+		if m ~= UNDEF then
+			return (n ~= UNDEF and toStr(n) or "Error") .. ": " .. toStr(m)
+		end
+	end
+	local ok, s = pcall(toStr, v)
+	return ok and s or "excepción JS"
+end
+
+-- evalúa una expresión/código con valor de retorno final (para Function() y eval indirecto)
+function JS.evalSource(code, scope)
+	local ast = JS.parse(code)
+	return JS.execProgram(ast, scope or globalScope)
+end
+
+-- ===== exportaciones =====
+I.newObj, I.rawObj, I.newArray, I.newSymbol = newObj, rawObj, newArray, newSymbol
+I.toStr, I.toNum, I.toKey, I.truthy, I.toPrimitive, I.typeOf, I.toInt32 = toStr, toNum, toKey, truthy, toPrimitive, typeOf, toInt32
+I.getMember, I.setMember, I.getFromObj, I.setOwn, I.deleteProp, I.hasProperty, I.ownKeys = getMember, setMember, getFromObj, setOwn, deleteProp, hasProperty, ownKeys
+I.callFn, I.throw, I.throwError, I.makeError, I.errToJS = callFn, throw, throwError, makeError, errToJS
+I.iterNext, I.iterToList, I.iterResult, I.isObject = iterNext, iterToList, iterResult, isObject
+I.numToStr, I.keyStr, I.setArrayLength, I.arraySet, I.ensureKey = numToStr, keyStr, setArrayLength, arraySet, ensureKey
+I.looseEq, I.instanceOf, I.lookup, I.declare, I.assignVar = looseEq, instanceOf, lookup, declare, assignVar
+I.bindPattern, I.evalClass, I.tick = bindPattern, evalClass, tick
+I.eval, I.exec = eval, exec
+I.genResume = JS.genResume
+I.depthReset = function() depth = 0 end
+I.getDepth = function() return depth end
+I.setDepth = function(d) depth = d end
+end
