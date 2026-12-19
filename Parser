@@ -1,1 +1,1034 @@
+-- parser.lua — parser ES2020 → AST
+return function(JS)
+local RESERVED = {}
+for w in ([[break case catch const continue debugger default do else export extends finally for if import in
+instanceof return switch throw try var while with]]):gmatch("%S+") do RESERVED[w] = true end
 
+local BINPREC = {["??"]=1,["||"]=2,["&&"]=3,["|"]=4,["^"]=5,["&"]=6,["=="]=7,["!="]=7,["==="]=7,["!=="]=7,
+	["<"]=8,[">"]=8,["<="]=8,[">="]=8,["instanceof"]=8,["in"]=8,["<<"]=9,[">>"]=9,[">>>"]=9,
+	["+"]=10,["-"]=10,["*"]=11,["/"]=11,["%"]=11,["**"]=12}
+local ASSIGN = {["="]=true,["+="]=true,["-="]=true,["*="]=true,["/="]=true,["%="]=true,["**="]=true,["<<="]=true,
+	[">>="]=true,[">>>="]=true,["&="]=true,["|="]=true,["^="]=true,["&&="]=true,["||="]=true,["??="]=true}
+
+local function collectNames(pat, out)
+	local t = pat.t
+	if t == "Id" then out[#out + 1] = pat.n
+	elseif t == "AsgP" then collectNames(pat.target, out)
+	elseif t == "Rest" then collectNames(pat.target, out)
+	elseif t == "ArrP" then
+		for _, e in ipairs(pat.els) do if e then collectNames(e, out) end end
+	elseif t == "ObjP" then
+		for _, p in ipairs(pat.props) do collectNames(p.v, out) end
+		if pat.rest then collectNames(pat.rest, out) end
+	end
+end
+
+local function makeParser(toks, src, st)
+	local p = 1
+	local tok = toks[1]
+	local noIn = false
+	local matchCache = {}
+	local parseAssign, parseStatement, parseBinary, parseUnary, parseLHS, parseBlockList, parseClass
+	local parseFunctionExpr, parseObject, parseArrayLit, parseBindingTarget, parseBindingElement
+
+	local function advance() local t = tok; p = p + 1; tok = toks[p] or toks[#toks]; return t end
+	local function peekTok(k) return toks[p + (k or 1)] or toks[#toks] end
+	local function lineOf(t)
+		local line = 1
+		local pos = (t and t.p) or 1
+		local i = 1
+		while true do
+			local f = src:find("\n", i, true)
+			if not f or f >= pos then break end
+			line = line + 1
+			i = f + 1
+		end
+		return line
+	end
+	local function fail(msg, t)
+		error("SyntaxError: " .. msg .. " (línea " .. lineOf(t or tok) .. ")", 0)
+	end
+	local function isP(v) return tok.t == "punc" and tok.v == v end
+	local function isId(v) return tok.t == "id" and tok.v == v end
+	local function eatP(v) if tok.t == "punc" and tok.v == v then advance(); return true end return false end
+	local function eatId(v) if tok.t == "id" and tok.v == v then advance(); return true end return false end
+	local function expectP(v)
+		if tok.t == "punc" and tok.v == v then return advance() end
+		fail("se esperaba '" .. v .. "' y llegó '" .. tostring(tok.v or tok.t) .. "'")
+	end
+	local function semi()
+		if tok.t == "punc" and tok.v == ";" then advance(); return end
+		if (tok.t == "punc" and tok.v == "}") or tok.t == "eof" or tok.nl then return end
+		fail("token inesperado '" .. tostring(tok.v) .. "'")
+	end
+	local function awaitOk() return st.ctx.async or (st.ctx.top and st.module) end
+
+	local function matchParen(idx)
+		if matchCache[idx] then return matchCache[idx] end
+		local depth = 0
+		local i = idx
+		while toks[i] do
+			local t = toks[i]
+			if t.t == "punc" then
+				local v = t.v
+				if v == "(" or v == "[" or v == "{" then depth = depth + 1
+				elseif v == ")" or v == "]" or v == "}" then
+					depth = depth - 1
+					if depth == 0 then matchCache[idx] = i; return i end
+				end
+			elseif t.t == "eof" then break end
+			i = i + 1
+		end
+		matchCache[idx] = idx
+		return idx
+	end
+
+	local function arrowAhead()
+		local t = tok
+		if t.t == "id" then
+			if t.v == "async" then
+				local n1 = peekTok(1)
+				if n1.nl then return false end
+				if n1.t == "id" and n1.v ~= "function" then
+					local n2 = peekTok(2)
+					return n2.t == "punc" and n2.v == "=>"
+				elseif n1.t == "punc" and n1.v == "(" then
+					local close = matchParen(p + 1)
+					local after = toks[close + 1]
+					return after ~= nil and after.t == "punc" and after.v == "=>"
+				end
+			end
+			local n1 = peekTok(1)
+			return n1.t == "punc" and n1.v == "=>" and not RESERVED[t.v]
+		elseif t.t == "punc" and t.v == "(" then
+			local close = matchParen(p)
+			local after = toks[close + 1]
+			return after ~= nil and after.t == "punc" and after.v == "=>" and not after.nl
+		end
+		return false
+	end
+
+	local function numKey(n) return JS.numToStr(n) end
+
+	local function parsePropKey()
+		if tok.t == "punc" and tok.v == "[" then
+			advance()
+			local e = parseAssign()
+			expectP("]")
+			return e, true
+		elseif tok.t == "str" then return advance().v, false
+		elseif tok.t == "num" then return numKey(advance().v), false
+		elseif tok.t == "id" then return advance().v, false
+		end
+		fail("clave de propiedad inválida '" .. tostring(tok.v) .. "'")
+	end
+
+	-- ===== patrones =====
+	function parseBindingTarget()
+		if isP("[") then
+			advance()
+			local els = {}
+			while not isP("]") do
+				if isP(",") then advance(); els[#els + 1] = false
+				else
+					if isP("...") then
+						advance()
+						els[#els + 1] = {t = "Rest", target = parseBindingTarget()}
+					else
+						els[#els + 1] = parseBindingElement()
+					end
+					if not isP("]") then expectP(",") end
+				end
+			end
+			expectP("]")
+			return {t = "ArrP", els = els}
+		elseif isP("{") then
+			advance()
+			local props, rest = {}, nil
+			while not isP("}") do
+				if isP("...") then
+					advance()
+					rest = parseBindingTarget()
+				else
+					local keyTok = tok
+					local key, computed = parsePropKey()
+					local v
+					if eatP(":") then v = parseBindingElement()
+					else
+						if keyTok.t ~= "id" then fail("destructuring inválido") end
+						v = {t = "Id", n = key}
+						if eatP("=") then v = {t = "AsgP", target = v, def = parseAssign()} end
+					end
+					props[#props + 1] = {k = key, computed = computed, v = v}
+				end
+				if not isP("}") then expectP(",") end
+			end
+			expectP("}")
+			return {t = "ObjP", props = props, rest = rest}
+		elseif tok.t == "id" then
+			return {t = "Id", n = advance().v}
+		end
+		fail("se esperaba un identificador, llegó '" .. tostring(tok.v) .. "'")
+	end
+
+	function parseBindingElement()
+		local target = parseBindingTarget()
+		if isP("=") then
+			advance()
+			return {t = "AsgP", target = target, def = parseAssign()}
+		end
+		return target
+	end
+
+	local function toPattern(n)
+		local t = n.t
+		if t == "Id" or t == "Mem" then return n
+		elseif t == "Arr" then
+			local els = {}
+			for i, e in ipairs(n.els) do
+				if e == false then els[i] = false
+				elseif e.t == "Spread" then els[i] = {t = "Rest", target = toPattern(e.e)}
+				else els[i] = toPattern(e) end
+			end
+			return {t = "ArrP", els = els}
+		elseif t == "Obj" then
+			local props, rest = {}, nil
+			for _, pr in ipairs(n.props) do
+				if pr.kind == "spread" then rest = toPattern(pr.v)
+				else props[#props + 1] = {k = pr.k, computed = pr.computed, v = toPattern(pr.v)} end
+			end
+			return {t = "ObjP", props = props, rest = rest}
+		elseif t == "Asg" and n.op == "=" then
+			return {t = "AsgP", target = toPattern(n.l), def = n.r}
+		elseif t == "AsgP" or t == "ArrP" or t == "ObjP" then return n
+		end
+		fail("destino de asignación inválido")
+	end
+
+	-- ===== funciones =====
+	local function parseParams()
+		expectP("(")
+		local params = {}
+		local saved = noIn
+		noIn = false
+		while not isP(")") do
+			if isP("...") then
+				advance()
+				params[#params + 1] = {t = "Rest", target = parseBindingTarget()}
+			else
+				params[#params + 1] = parseBindingElement()
+			end
+			if not isP(")") then expectP(",") end
+		end
+		expectP(")")
+		noIn = saved
+		return params
+	end
+
+	local function parseFnBody()
+		expectP("{")
+		local saved = noIn
+		noIn = false
+		local list, scoped = parseBlockList()
+		expectP("}")
+		noIn = saved
+		-- directiva "use strict"
+		local first = list[1]
+		if first and first.t == "Expr" and first.e.t == "Str" and first.e.v == "use strict" then st.ctx.strict = true end
+		return list
+	end
+
+	local function parseFunctionRest(isAsync, isGen, name, isMethod)
+		local ctx = {async = isAsync, gen = isGen, vars = {}, parent = st.ctx, strict = st.ctx.strict}
+		local node = {t = "Fn", name = name or "", async = isAsync, gen = isGen, method = isMethod}
+		ctx.node = node
+		st.ctx = ctx
+		node.params = parseParams()
+		node.body = parseFnBody()
+		node.varNames = ctx.vars
+		node.strict = ctx.strict
+		st.ctx = ctx.parent
+		return node
+	end
+
+	local function parseArrow()
+		local isAsync = false
+		if isId("async") then
+			local n1 = peekTok()
+			if not (n1.t == "punc" and n1.v == "=>") then isAsync = true; advance() end
+		end
+		local ctx = {async = isAsync, arrow = true, vars = {}, parent = st.ctx, strict = st.ctx.strict}
+		local node = {t = "Fn", arrow = true, async = isAsync, name = ""}
+		ctx.node = node
+		st.ctx = ctx
+		local saved = noIn
+		if tok.t == "id" then node.params = {{t = "Id", n = advance().v}}
+		else node.params = parseParams() end
+		expectP("=>")
+		if isP("{") then
+			noIn = false
+			node.body = parseFnBody()
+		else
+			noIn = saved
+			node.expr = true
+			node.body = parseAssign()
+		end
+		noIn = saved
+		node.varNames = ctx.vars
+		node.strict = ctx.strict
+		st.ctx = ctx.parent
+		return node
+	end
+
+	function parseFunctionExpr(isAsync)
+		advance() -- function
+		local isGen = eatP("*")
+		local name
+		if tok.t == "id" and not isP("(") then name = advance().v end
+		return parseFunctionRest(isAsync, isGen, name)
+	end
+
+	-- ===== clases =====
+	function parseClass()
+		advance() -- class
+		local name
+		if tok.t == "id" and tok.v ~= "extends" then name = advance().v end
+		local super
+		if eatId("extends") then super = parseLHS() end
+		expectP("{")
+		local savedStrict = st.ctx.strict
+		st.ctx.strict = true
+		local members, ctor = {}, nil
+		while not isP("}") do
+			if eatP(";") then
+			else
+				local m = {static = false, kind = "method"}
+				if isId("static") then
+					local nx = peekTok()
+					if not (nx.t == "punc" and (nx.v == "(" or nx.v == "=" or nx.v == ";" or nx.v == "}")) then
+						advance()
+						m.static = true
+					end
+				end
+				if m.static and isP("{") then
+					local ctx = {vars = {}, parent = st.ctx, strict = true}
+					local node = {t = "Fn", name = "", params = {}, method = true}
+					ctx.node = node
+					st.ctx = ctx
+					node.body = parseFnBody()
+					node.varNames = ctx.vars
+					node.strict = true
+					st.ctx = ctx.parent
+					m.kind = "static_block"
+					m.v = node
+					members[#members + 1] = m
+				else
+					local isAsync, isGen, kind = false, false, "method"
+					if tok.t == "id" and (tok.v == "get" or tok.v == "set" or tok.v == "async") then
+						local nx = peekTok()
+						local isMod = not (nx.t == "punc" and (nx.v == "(" or nx.v == "=" or nx.v == ";" or nx.v == "}"))
+						if tok.v == "async" and nx.nl then isMod = false end
+						if isMod then
+							local mname = advance().v
+							if mname == "async" then isAsync = true else kind = mname end
+						end
+					end
+					if isP("*") then advance(); isGen = true end
+					local key, computed = parsePropKey()
+					m.k, m.computed = key, computed
+					if isP("(") then
+						local fn = parseFunctionRest(isAsync, isGen, type(key) == "string" and key or "", true)
+						if key == "constructor" and not m.static and not computed then
+							ctor = fn
+						else
+							m.kind = kind
+							m.v = fn
+							members[#members + 1] = m
+						end
+					else
+						m.kind = "field"
+						if eatP("=") then
+							local saved = noIn
+							noIn = false
+							m.init = parseAssign()
+							noIn = saved
+						end
+						semi()
+						members[#members + 1] = m
+					end
+				end
+			end
+		end
+		expectP("}")
+		st.ctx.strict = savedStrict
+		return {t = "Class", name = name, super = super, ctor = ctor, members = members}
+	end
+
+	-- ===== literales =====
+	function parseArrayLit()
+		expectP("[")
+		local saved = noIn
+		noIn = false
+		local els = {}
+		while not isP("]") do
+			if isP(",") then advance(); els[#els + 1] = false
+			else
+				if isP("...") then
+					advance()
+					els[#els + 1] = {t = "Spread", e = parseAssign()}
+				else
+					els[#els + 1] = parseAssign()
+				end
+				if not isP("]") then expectP(",") end
+			end
+		end
+		expectP("]")
+		noIn = saved
+		return {t = "Arr", els = els}
+	end
+
+	function parseObject()
+		expectP("{")
+		local saved = noIn
+		noIn = false
+		local props = {}
+		while not isP("}") do
+			if isP("...") then
+				advance()
+				props[#props + 1] = {kind = "spread", v = parseAssign()}
+			else
+				local isAsync, isGen, kind = false, false, "init"
+				if tok.t == "id" and (tok.v == "get" or tok.v == "set" or tok.v == "async") then
+					local nx = peekTok()
+					local isMod = not (nx.t == "punc" and (nx.v == "," or nx.v == ":" or nx.v == "(" or nx.v == "}" or nx.v == "="))
+					if tok.v == "async" and nx.nl then isMod = false end
+					if isMod then
+						local mname = advance().v
+						if mname == "async" then isAsync = true else kind = mname end
+					end
+				end
+				if isP("*") then advance(); isGen = true end
+				local keyTok = tok
+				local key, computed = parsePropKey()
+				if kind == "get" or kind == "set" then
+					local fn = parseFunctionRest(false, false, type(key) == "string" and key or "", true)
+					props[#props + 1] = {kind = kind, k = key, computed = computed, v = fn}
+				elseif isP("(") then
+					local fn = parseFunctionRest(isAsync, isGen, type(key) == "string" and key or "", true)
+					props[#props + 1] = {kind = "init", k = key, computed = computed, v = fn, method = true}
+				elseif eatP(":") then
+					props[#props + 1] = {kind = "init", k = key, computed = computed, v = parseAssign()}
+				else
+					if keyTok.t ~= "id" then fail("propiedad de objeto inválida") end
+					local v = {t = "Id", n = key}
+					if st.ctx and key == "arguments" then
+						local c = st.ctx
+						while c.arrow do c = c.parent end
+						if c.node then c.node.usesArgs = true end
+					end
+					if isP("=") then
+						advance()
+						v = {t = "Asg", op = "=", l = v, r = parseAssign(), shorthand = true}
+					end
+					props[#props + 1] = {kind = "init", k = key, computed = false, v = v}
+				end
+			end
+			if not isP("}") then expectP(",") end
+		end
+		expectP("}")
+		noIn = saved
+		return {t = "Obj", props = props}
+	end
+
+	local function parseTemplateExprs(tk)
+		local exprs = {}
+		for i, etoks in ipairs(tk.exprs) do
+			local sub = makeParser(etoks, src, st)
+			exprs[i] = sub.expression()
+		end
+		return exprs
+	end
+
+	local function parseArgs()
+		expectP("(")
+		local saved = noIn
+		noIn = false
+		local args = {}
+		while not isP(")") do
+			if isP("...") then
+				advance()
+				args[#args + 1] = {t = "Spread", e = parseAssign()}
+			else
+				args[#args + 1] = parseAssign()
+			end
+			if not isP(")") then expectP(",") end
+		end
+		expectP(")")
+		noIn = saved
+		return args
+	end
+
+	local function parsePrimary()
+		local t = tok
+		local tt = t.t
+		if tt == "num" then advance(); return {t = "Num", v = t.v}
+		elseif tt == "str" then advance(); return {t = "Str", v = t.v}
+		elseif tt == "tpl" then
+			advance()
+			return {t = "Tpl", quasis = t.v, exprs = parseTemplateExprs(t)}
+		elseif tt == "regex" then advance(); return {t = "Regex", p = t.v, f = t.flags}
+		elseif tt == "id" then
+			local v = t.v
+			if v == "function" then return parseFunctionExpr(false)
+			elseif v == "async" then
+				local nx = peekTok()
+				if nx.t == "id" and nx.v == "function" and not nx.nl then
+					advance()
+					return parseFunctionExpr(true)
+				end
+			elseif v == "class" then return parseClass()
+			elseif v == "this" then advance(); return {t = "This"}
+			elseif v == "super" then advance(); return {t = "Super"}
+			elseif v == "null" then advance(); return {t = "Null"}
+			elseif v == "true" then advance(); return {t = "Bool", v = true}
+			elseif v == "false" then advance(); return {t = "Bool", v = false}
+			elseif v == "new" then return nil
+			elseif RESERVED[v] then fail("token inesperado '" .. v .. "'")
+			end
+			advance()
+			if v == "arguments" then
+				local c = st.ctx
+				while c and c.arrow do c = c.parent end
+				if c and c.node then c.node.usesArgs = true end
+			end
+			return {t = "Id", n = v}
+		elseif tt == "punc" then
+			local v = t.v
+			if v == "(" then
+				advance()
+				local saved = noIn
+				noIn = false
+				local e = parseAssign()
+				if isP(",") then
+					local es = {e}
+					while eatP(",") do es[#es + 1] = parseAssign() end
+					e = {t = "Seq", es = es}
+				end
+				expectP(")")
+				noIn = saved
+				return e
+			elseif v == "[" then return parseArrayLit()
+			elseif v == "{" then return parseObject()
+			end
+		end
+		fail("token inesperado '" .. tostring(t.v or t.t) .. "'")
+	end
+
+	local function parseNew()
+		advance() -- new
+		if isP(".") then
+			advance()
+			advance() -- target
+			return {t = "NewTarget"}
+		end
+		local callee
+		if isId("new") then callee = parseNew() else callee = parsePrimary() end
+		while true do
+			if isP(".") then
+				advance()
+				callee = {t = "Mem", o = callee, p = advance().v}
+			elseif isP("[") then
+				advance()
+				local e = parseAssign()
+				expectP("]")
+				callee = {t = "Mem", o = callee, p = e, comp = true}
+			elseif tok.t == "tpl" then
+				local tk = advance()
+				callee = {t = "TTpl", tag = callee, quasis = tk.v, raws = tk.raws, exprs = parseTemplateExprs(tk)}
+			else break end
+		end
+		local args = {}
+		if isP("(") then args = parseArgs() end
+		return {t = "New", f = callee, args = args}
+	end
+
+	function parseLHS()
+		local e
+		if isId("new") then e = parseNew()
+		elseif isId("import") then
+			local nx = peekTok()
+			if nx.t == "punc" and nx.v == "(" then
+				advance(); advance()
+				local arg = parseAssign()
+				eatP(",")
+				if not isP(")") then parseAssign(); eatP(",") end
+				expectP(")")
+				e = {t = "ImportCall", e = arg}
+			elseif nx.t == "punc" and nx.v == "." then
+				advance(); advance(); advance()
+				e = {t = "ImportMeta"}
+			else fail("import inesperado") end
+		else e = parsePrimary() end
+		local sawOpt = false
+		while true do
+			local t = tok
+			if t.t == "punc" then
+				local v = t.v
+				if v == "." then
+					advance()
+					if tok.t ~= "id" then fail("nombre de propiedad esperado") end
+					e = {t = "Mem", o = e, p = advance().v}
+				elseif v == "?." then
+					advance()
+					sawOpt = true
+					if isP("(") then
+						e = {t = "Call", f = e, args = parseArgs(), opt = true}
+					elseif isP("[") then
+						advance()
+						local saved = noIn
+						noIn = false
+						local k = parseAssign()
+						noIn = saved
+						expectP("]")
+						e = {t = "Mem", o = e, p = k, comp = true, opt = true}
+					else
+						if tok.t ~= "id" then fail("nombre de propiedad esperado") end
+						e = {t = "Mem", o = e, p = advance().v, opt = true}
+					end
+				elseif v == "[" then
+					advance()
+					local saved = noIn
+					noIn = false
+					local k = parseAssign()
+					noIn = saved
+					expectP("]")
+					e = {t = "Mem", o = e, p = k, comp = true}
+				elseif v == "(" then
+					e = {t = "Call", f = e, args = parseArgs()}
+				else break end
+			elseif t.t == "tpl" then
+				advance()
+				e = {t = "TTpl", tag = e, quasis = t.v, raws = t.raws, exprs = parseTemplateExprs(t)}
+			else break end
+		end
+		if sawOpt then e = {t = "Chain", e = e} end
+		return e
+	end
+
+	local function parsePostfix()
+		local e = parseLHS()
+		if tok.t == "punc" and (tok.v == "++" or tok.v == "--") and not tok.nl then
+			local op = advance().v
+			return {t = "Upd", op = op, prefix = false, e = e}
+		end
+		return e
+	end
+
+	function parseUnary()
+		local t = tok
+		if t.t == "punc" then
+			local v = t.v
+			if v == "!" or v == "-" or v == "+" or v == "~" then
+				advance()
+				return {t = "Un", op = v, e = parseUnary()}
+			elseif v == "++" or v == "--" then
+				advance()
+				return {t = "Upd", op = v, prefix = true, e = parseUnary()}
+			end
+		elseif t.t == "id" then
+			local v = t.v
+			if v == "typeof" or v == "void" or v == "delete" then
+				advance()
+				return {t = "Un", op = v, e = parseUnary()}
+			elseif v == "await" and awaitOk() then
+				advance()
+				return {t = "Await", e = parseUnary()}
+			end
+		end
+		return parsePostfix()
+	end
+
+	function parseBinary(minPrec)
+		local left = parseUnary()
+		while true do
+			local op
+			if tok.t == "punc" then op = tok.v
+			elseif tok.t == "id" and (tok.v == "instanceof" or (tok.v == "in" and not noIn)) then op = tok.v end
+			local prec = op and BINPREC[op]
+			if not prec or prec < minPrec then break end
+			advance()
+			local right
+			if op == "**" then right = parseBinary(prec) else right = parseBinary(prec + 1) end
+			if op == "&&" or op == "||" or op == "??" then left = {t = "Log", op = op, l = left, r = right}
+			else left = {t = "Bin", op = op, l = left, r = right} end
+		end
+		return left
+	end
+
+	local function parseCond()
+		local test = parseBinary(1)
+		if isP("?") then
+			advance()
+			local saved = noIn
+			noIn = false
+			local a = parseAssign()
+			noIn = saved
+			expectP(":")
+			local b = parseAssign()
+			return {t = "Cond", c = test, a = a, b = b}
+		end
+		return test
+	end
+
+	function parseAssign()
+		if tok.t == "id" and tok.v == "yield" and st.ctx.gen then
+			advance()
+			local deleg = false
+			if isP("*") then advance(); deleg = true end
+			local e
+			if not (tok.nl or (tok.t == "punc" and (tok.v == ")" or tok.v == "]" or tok.v == "}" or tok.v == "," or tok.v == ";" or tok.v == ":")) or tok.t == "eof") then
+				e = parseAssign()
+			end
+			return {t = "Yield", e = e, deleg = deleg}
+		end
+		if arrowAhead() then return parseArrow() end
+		local left = parseCond()
+		if tok.t == "punc" and ASSIGN[tok.v] then
+			local op = advance().v
+			if op == "=" and (left.t == "Arr" or left.t == "Obj") then left = toPattern(left) end
+			if left.t == "Chain" then fail("destino de asignación inválido") end
+			local right = parseAssign()
+			return {t = "Asg", op = op, l = left, r = right}
+		end
+		return left
+	end
+
+	local function parseExpression()
+		local e = parseAssign()
+		if isP(",") then
+			local es = {e}
+			while eatP(",") do es[#es + 1] = parseAssign() end
+			return {t = "Seq", es = es}
+		end
+		return e
+	end
+
+	-- ===== sentencias =====
+	local function parseVar()
+		local kind = advance().v
+		local decls = {}
+		repeat
+			local target = parseBindingTarget()
+			local init
+			if eatP("=") then init = parseAssign() end
+			if kind == "var" then collectNames(target, st.ctx.vars) end
+			decls[#decls + 1] = {target = target, init = init}
+		until not eatP(",")
+		return {t = "Var", kind = kind, decls = decls}
+	end
+
+	local function letDecl()
+		local nx = peekTok()
+		return nx.t == "id" and not (nx.v == "in" or nx.v == "of" or nx.v == "instanceof") or (nx.t == "punc" and (nx.v == "[" or nx.v == "{"))
+	end
+
+	local function parseBlock()
+		expectP("{")
+		local list, scoped = parseBlockList()
+		expectP("}")
+		return {t = "Block", body = list, scoped = scoped}
+	end
+
+	local function parseFunctionDecl(isAsync)
+		advance() -- function
+		local isGen = eatP("*")
+		local name = advance().v
+		local fn = parseFunctionRest(isAsync, isGen, name)
+		return {t = "FnDecl", name = name, fn = fn}
+	end
+
+	local function parseImport()
+		advance() -- import
+		local node = {t = "Import", named = {}}
+		if tok.t == "str" then
+			node.spec = advance().v
+			semi()
+			return node
+		end
+		if tok.t == "id" then
+			node.def = advance().v
+			eatP(",")
+		end
+		if isP("*") then
+			advance()
+			if not eatId("as") then fail("se esperaba 'as'") end
+			node.ns = advance().v
+		elseif isP("{") then
+			advance()
+			while not isP("}") do
+				local imported = advance().v
+				local localName = imported
+				if tok.t == "str" then localName = imported end
+				if eatId("as") then localName = advance().v end
+				node.named[#node.named + 1] = {imported = imported, ["local"] = localName}
+				if not isP("}") then expectP(",") end
+			end
+			expectP("}")
+		end
+		if not eatId("from") then fail("se esperaba 'from'") end
+		if tok.t ~= "str" then fail("se esperaba un string de módulo") end
+		node.spec = advance().v
+		if isId("with") or isId("assert") then
+			advance()
+			parseObject()
+		end
+		semi()
+		return node
+	end
+
+	local function parseExport()
+		advance() -- export
+		if isId("default") then
+			advance()
+			if isId("function") or (isId("async") and peekTok().t == "id" and peekTok().v == "function") then
+				local isAsync = false
+				if isId("async") then advance(); isAsync = true end
+				local save = p
+				advance() -- function
+				local isGen = eatP("*")
+				local name
+				if tok.t == "id" then name = advance().v end
+				local fn = parseFunctionRest(isAsync, isGen, name)
+				if name then return {t = "ExpDefault", decl = {t = "FnDecl", name = name, fn = fn}, name = name} end
+				return {t = "ExpDefault", e = fn}
+			elseif isId("class") then
+				local cls = parseClass()
+				if cls.name then return {t = "ExpDefault", decl = {t = "ClassDecl", cls = cls}, name = cls.name} end
+				return {t = "ExpDefault", e = cls}
+			end
+			local e = parseAssign()
+			semi()
+			return {t = "ExpDefault", e = e}
+		elseif isP("{") then
+			advance()
+			local specs = {}
+			while not isP("}") do
+				local lname = advance().v
+				local ename = lname
+				if eatId("as") then ename = advance().v end
+				specs[#specs + 1] = {["local"] = lname, exported = ename}
+				if not isP("}") then expectP(",") end
+			end
+			expectP("}")
+			local from
+			if eatId("from") then from = advance().v end
+			semi()
+			return {t = "ExpNamed", specs = specs, from = from}
+		elseif isP("*") then
+			advance()
+			local as
+			if eatId("as") then as = advance().v end
+			if not eatId("from") then fail("se esperaba 'from'") end
+			local from = advance().v
+			semi()
+			return {t = "ExpAll", from = from, as = as}
+		end
+		local decl = parseStatement()
+		return {t = "ExpDecl", decl = decl}
+	end
+
+	function parseStatement()
+		local t = tok
+		if t.t == "punc" then
+			if t.v == "{" then return parseBlock()
+			elseif t.v == ";" then advance(); return {t = "Empty"} end
+		elseif t.t == "id" then
+			local v = t.v
+			if v == "var" or v == "const" or (v == "let" and letDecl()) then
+				local d = parseVar()
+				semi()
+				return d
+			elseif v == "function" then return parseFunctionDecl(false)
+			elseif v == "async" and peekTok().t == "id" and peekTok().v == "function" and not peekTok().nl then
+				advance()
+				return parseFunctionDecl(true)
+			elseif v == "class" then return {t = "ClassDecl", cls = parseClass()}
+			elseif v == "if" then
+				advance()
+				expectP("(")
+				local c = parseExpression()
+				expectP(")")
+				local a = parseStatement()
+				local b
+				if eatId("else") then b = parseStatement() end
+				return {t = "If", c = c, a = a, b = b}
+			elseif v == "for" then
+				advance()
+				local isAwait = eatId("await")
+				expectP("(")
+				local init
+				if isP(";") then
+				elseif isId("var") or isId("const") or (isId("let") and letDecl()) then
+					noIn = true
+					init = parseVar()
+					noIn = false
+				else
+					noIn = true
+					init = parseExpression()
+					noIn = false
+				end
+				if isId("of") or isId("in") then
+					local isOf = advance().v == "of"
+					local left = init
+					if left.t ~= "Var" then left = toPattern(left) end
+					local right = isOf and parseAssign() or parseExpression()
+					expectP(")")
+					local body = parseStatement()
+					return {t = isOf and "ForOf" or "ForIn", left = left, right = right, body = body, await = isAwait}
+				end
+				if init and init.t ~= "Var" then init = {t = "Expr", e = init} end
+				expectP(";")
+				local test, update
+				if not isP(";") then test = parseExpression() end
+				expectP(";")
+				if not isP(")") then update = parseExpression() end
+				expectP(")")
+				return {t = "For", init = init, test = test, update = update, body = parseStatement()}
+			elseif v == "while" then
+				advance()
+				expectP("(")
+				local c = parseExpression()
+				expectP(")")
+				return {t = "While", test = c, body = parseStatement()}
+			elseif v == "do" then
+				advance()
+				local body = parseStatement()
+				if not eatId("while") then fail("se esperaba 'while'") end
+				expectP("(")
+				local c = parseExpression()
+				expectP(")")
+				eatP(";")
+				return {t = "DoWhile", test = c, body = body}
+			elseif v == "return" then
+				advance()
+				local e
+				if not (isP(";") or isP("}") or tok.t == "eof" or tok.nl) then e = parseExpression() end
+				semi()
+				return {t = "Ret", e = e}
+			elseif v == "break" or v == "continue" then
+				advance()
+				local label
+				if tok.t == "id" and not tok.nl and not RESERVED[tok.v] then label = advance().v end
+				semi()
+				return {t = v == "break" and "Brk" or "Cont", label = label}
+			elseif v == "throw" then
+				advance()
+				local e = parseExpression()
+				semi()
+				return {t = "Thr", e = e}
+			elseif v == "try" then
+				advance()
+				local node = {t = "Try"}
+				node.block = parseBlock()
+				if eatId("catch") then
+					if eatP("(") then
+						node.param = parseBindingTarget()
+						expectP(")")
+					end
+					node.handler = parseBlock()
+				end
+				if eatId("finally") then node.finalizer = parseBlock() end
+				if not node.handler and not node.finalizer then fail("try sin catch ni finally") end
+				return node
+			elseif v == "switch" then
+				advance()
+				expectP("(")
+				local d = parseExpression()
+				expectP(")")
+				expectP("{")
+				local cases = {}
+				while not isP("}") do
+					local c = {body = {}}
+					if eatId("default") then c.default = true
+					else
+						if not eatId("case") then fail("se esperaba 'case'") end
+						c.test = parseExpression()
+					end
+					expectP(":")
+					while not (isP("}") or isId("case") or isId("default")) do
+						c.body[#c.body + 1] = parseStatement()
+					end
+					cases[#cases + 1] = c
+				end
+				expectP("}")
+				return {t = "Switch", d = d, cases = cases}
+			elseif v == "debugger" then advance(); semi(); return {t = "Empty"}
+			elseif v == "import" then
+				local nx = peekTok()
+				if not (nx.t == "punc" and (nx.v == "(" or nx.v == ".")) then return parseImport() end
+			elseif v == "export" then return parseExport()
+			elseif not RESERVED[v] and peekTok().t == "punc" and peekTok().v == ":" then
+				advance(); advance()
+				local body = parseStatement()
+				body.label = v
+				return {t = "Label", label = v, body = body}
+			end
+		end
+		local e = parseExpression()
+		semi()
+		return {t = "Expr", e = e}
+	end
+
+	function parseBlockList()
+		local list = {}
+		local fns = {}
+		local scoped = false
+		while not (isP("}") or tok.t == "eof") do
+			local s = parseStatement()
+			list[#list + 1] = s
+			local tt = s.t
+			if tt == "FnDecl" then fns[#fns + 1] = s; scoped = true
+			elseif tt == "ClassDecl" then scoped = true
+			elseif tt == "Var" and s.kind ~= "var" then scoped = true
+			elseif (tt == "ExpDecl" or tt == "ExpDefault") and s.decl and s.decl.t == "FnDecl" then fns[#fns + 1] = s.decl end
+		end
+		if #fns > 0 then list.fns = fns end
+		return list, scoped
+	end
+
+	local self = {}
+	function self.expression() return parseExpression() end
+	function self.program()
+		local ctx = st.ctx
+		local list = {}
+		local fns = {}
+		while tok.t ~= "eof" do
+			local s = parseStatement()
+			list[#list + 1] = s
+			if s.t == "FnDecl" then fns[#fns + 1] = s
+			elseif (s.t == "ExpDecl" or s.t == "ExpDefault") and s.decl and s.decl.t == "FnDecl" then fns[#fns + 1] = s.decl end
+		end
+		if #fns > 0 then list.fns = fns end
+		local first = list[1]
+		local strict = st.module or (first and first.t == "Expr" and first.e.t == "Str" and first.e.v == "use strict")
+		return {t = "Program", body = list, varNames = ctx.vars, module = st.module, strict = strict}
+	end
+	return self
+end
+
+function JS.parse(src, opts)
+	opts = opts or {}
+	local toks = JS.tokenize(src)
+	local st = {module = opts.module == true}
+	st.ctx = {top = true, vars = {}, strict = st.module, async = false}
+	local parser = makeParser(toks, src, st)
+	return parser.program()
+end
+
+function JS.parseExpression(src)
+	local toks = JS.tokenize(src)
+	local st = {module = false}
+	st.ctx = {top = true, vars = {}, strict = false}
+	return makeParser(toks, src, st).expression()
+end
+end
