@@ -1,14 +1,13 @@
 local JS = {}
 
-local JS_OP_LIMIT   = 120000
-local JS_MAX_SCRIPT = 180000
-local JS_MAX_SCRIPTS = 40
+local JS_OP_LIMIT    = 150000
+local JS_MAX_SCRIPT  = 220000
+local JS_MAX_SCRIPTS = 50
 
 local UNDEF = { __js = "undefined" }
-local NULL  = nil
 
-local function isIdentStart(c) return c:match("[%a_$]") \~= nil end
-local function isIdent(c)      return c:match("[%w_$]") \~= nil end
+local function isIdentStart(c) return c:match("[%a_$]") ~= nil end
+local function isIdent(c)      return c:match("[%w_$]") ~= nil end
 
 local KEYWORDS = {
 	["var"]=true,["let"]=true,["const"]=true,["function"]=true,["return"]=true,
@@ -19,8 +18,7 @@ local KEYWORDS = {
 	["switch"]=true,["case"]=true,["default"]=true,["in"]=true,["of"]=true,
 	["instanceof"]=true,["void"]=true,["delete"]=true,["with"]=true,
 	["class"]=true,["extends"]=true,["super"]=true,["static"]=true,
-	["import"]=true,["export"]=true,["from"]=true,["as"]=true,
-	["async"]=true,["await"]=true,["yield"]=true,
+	["async"]=true,["await"]=true,["yield"]=true,["import"]=true,["export"]=true,
 }
 
 function JS.tokenize(src)
@@ -34,7 +32,7 @@ function JS.tokenize(src)
 			adv()
 		elseif c == "/" and peek(1) == "/" then
 			adv(2)
-			while i <= n and peek() \~= "\n" do adv() end
+			while i <= n and peek() ~= "\n" do adv() end
 		elseif c == "/" and peek(1) == "*" then
 			adv(2)
 			while i <= n and not (peek() == "*" and peek(1) == "/") do adv() end
@@ -49,23 +47,13 @@ function JS.tokenize(src)
 					if nx == "u" then
 						local hex = src:sub(j+2, j+5)
 						local code = tonumber(hex, 16)
-						if code then
-							buf[#buf+1] = (code < 128 and string.char(code)) or "?"
-							j = j + 6
-						else
-							buf[#buf+1] = nx
-							j = j + 2
-						end
+						buf[#buf+1] = (code and code < 128 and string.char(code)) or "?"
+						j = j + (code and 6 or 2)
 					elseif nx == "x" then
 						local hex = src:sub(j+2, j+3)
 						local code = tonumber(hex, 16)
-						if code then
-							buf[#buf+1] = string.char(code)
-							j = j + 4
-						else
-							buf[#buf+1] = nx
-							j = j + 2
-						end
+						buf[#buf+1] = code and string.char(code) or nx
+						j = j + (code and 4 or 2)
 					else
 						buf[#buf+1] = map[nx] or nx
 						j = j + 2
@@ -107,19 +95,15 @@ function JS.tokenize(src)
 			end
 			i = j
 		else
-			local two = src:sub(i, i+1)
-			local three = src:sub(i, i+2)
+			local two, three = src:sub(i, i+1), src:sub(i, i+2)
 			if three == "===" or three == "!==" or three == ">>>" or three == "..." then
-				tokens[#tokens+1] = {t="op", v=three}
-				i = i + 3
+				tokens[#tokens+1] = {t="op", v=three} ; i = i + 3
 			elseif two == "==" or two == "!=" or two == "<=" or two == ">=" or two == "&&" or two == "||"
 				or two == "++" or two == "--" or two == "+=" or two == "-=" or two == "*=" or two == "/="
 				or two == "%=" or two == "<<" or two == ">>" or two == "=>" or two == "**" then
-				tokens[#tokens+1] = {t="op", v=two}
-				i = i + 2
+				tokens[#tokens+1] = {t="op", v=two} ; i = i + 2
 			else
-				tokens[#tokens+1] = {t="op", v=c}
-				i = i + 1
+				tokens[#tokens+1] = {t="op", v=c} ; i = i + 1
 			end
 		end
 	end
@@ -130,43 +114,27 @@ end
 function JS.parse(tokens)
 	local p = 1
 	local function cur() return tokens[p] or {t="eof"} end
-	local function at(t, v)
-		local c = cur()
-		return c.t == t and (v == nil or c.v == v)
-	end
+	local function at(t, v) local c = cur() return c.t == t and (v == nil or c.v == v) end
 	local function atOp(v) return at("op", v) end
 	local function eat(t, v)
 		local c = cur()
-		if c.t \~= t or (v \~= nil and c.v \~= v) then
+		if c.t ~= t or (v ~= nil and c.v ~= v) then
 			error("JS parse: expected "..tostring(t)..(v and (" "..v) or "").." got "..tostring(c.t).." "..tostring(c.v), 0)
 		end
 		p = p + 1
 		return c
 	end
-	local function tryEat(t, v)
-		if at(t, v) then p = p + 1 return true end
-		return false
-	end
-	local function tryOp(v)
-		if atOp(v) then p = p + 1 return true end
-		return false
-	end
+	local function tryOp(v) if atOp(v) then p = p + 1 return true end return false end
 
 	local parseExpr, parseStmt, parseBlock, parsePrimary, parseAssign
 
 	parsePrimary = function()
 		local c = cur()
-		if c.t == "number" or c.t == "string" or c.t == "bool" then
-			p = p + 1
-			return {k="lit", v=c.v}
-		end
+		if c.t == "number" or c.t == "string" or c.t == "bool" then p = p + 1 return {k="lit", v=c.v} end
 		if c.t == "null" then p = p + 1 return {k="lit", v=nil} end
 		if c.t == "undefined" then p = p + 1 return {k="undef"} end
 		if c.t == "this" then p = p + 1 return {k="this"} end
-		if c.t == "ident" then
-			p = p + 1
-			return {k="id", name=c.v}
-		end
+		if c.t == "ident" then p = p + 1 return {k="id", name=c.v} end
 		if tryOp("(") then
 			local e = parseExpr()
 			eat("op", ")")
@@ -176,13 +144,8 @@ function JS.parse(tokens)
 			p = p + 1
 			local els = {}
 			while not atOp("]") and not at("eof") do
-				if atOp(",") then
-					els[#els+1] = {k="undef"}
-					p = p + 1
-				else
-					els[#els+1] = parseAssign()
-					if not tryOp(",") then break end
-				end
+				if atOp(",") then els[#els+1] = {k="undef"} ; p = p + 1
+				else els[#els+1] = parseAssign() ; if not tryOp(",") then break end end
 			end
 			eat("op", "]")
 			return {k="arr", els=els}
@@ -192,10 +155,7 @@ function JS.parse(tokens)
 			local props = {}
 			while not atOp("}") and not at("eof") do
 				local key
-				if at("ident") or at("string") or at("number") then
-					key = cur().v
-					p = p + 1
-				else break end
+				if at("ident") or at("string") or at("number") then key = cur().v ; p = p + 1 else break end
 				if not tryOp(":") then break end
 				props[#props+1] = {key=tostring(key), val=parseAssign()}
 				if not tryOp(",") then break end
@@ -205,8 +165,7 @@ function JS.parse(tokens)
 		end
 		if at("function") then
 			p = p + 1
-			local name = nil
-			if at("ident") then name = cur().v ; p = p + 1 end
+			local name = at("ident") and eat("ident").v or nil
 			eat("op", "(")
 			local params = {}
 			while not atOp(")") and not at("eof") do
@@ -214,18 +173,16 @@ function JS.parse(tokens)
 				if not tryOp(",") then break end
 			end
 			eat("op", ")")
-			local body = parseBlock()
-			return {k="fn", name=name, params=params, body=body}
+			return {k="fn", name=name, params=params, body=parseBlock()}
 		end
-		error("JS parse: unexpected token "..tostring(c.t).." "..tostring(c.v), 0)
+		error("JS parse: unexpected "..tostring(c.t).." "..tostring(c.v), 0)
 	end
 
 	local function parseMember()
 		local e = parsePrimary()
 		while true do
 			if tryOp(".") then
-				local name = eat("ident").v
-				e = {k="member", obj=e, prop=name}
+				e = {k="member", obj=e, prop=eat("ident").v}
 			elseif tryOp("[") then
 				local idx = parseExpr()
 				eat("op", "]")
@@ -233,45 +190,28 @@ function JS.parse(tokens)
 			elseif tryOp("(") then
 				local args = {}
 				if not atOp(")") then
-					repeat
-						args[#args+1] = parseAssign()
-					until not tryOp(",")
+					repeat args[#args+1] = parseAssign() until not tryOp(",")
 				end
 				eat("op", ")")
 				e = {k="call", callee=e, args=args}
-			else
-				break
-			end
+			else break end
 		end
 		return e
 	end
 
 	local function parseUnary()
-		if tryOp("!") or tryOp("-") or tryOp("+") or tryOp("\~") then
-			local op = tokens[p-1].v
-			return {k="unary", op=op, arg=parseUnary()}
+		if tryOp("!") or tryOp("-") or tryOp("+") or tryOp("~") then
+			return {k="unary", op=tokens[p-1].v, arg=parseUnary()}
 		end
-		if at("typeof") then
-			p = p + 1
-			return {k="unary", op="typeof", arg=parseUnary()}
-		end
-		if at("void") then
-			p = p + 1
-			return {k="unary", op="void", arg=parseUnary()}
-		end
-		if at("new") then
-			p = p + 1
-			local callee = parseMember()
-			return {k="new", callee=callee}
-		end
+		if at("typeof") then p = p + 1 return {k="unary", op="typeof", arg=parseUnary()} end
+		if at("void") then p = p + 1 return {k="unary", op="void", arg=parseUnary()} end
+		if at("new") then p = p + 1 return {k="new", callee=parseMember()} end
 		if tryOp("++") or tryOp("--") then
-			local op = tokens[p-1].v
-			return {k="pre", op=op, arg=parseUnary()}
+			return {k="pre", op=tokens[p-1].v, arg=parseUnary()}
 		end
 		local e = parseMember()
 		if tryOp("++") or tryOp("--") then
-			local op = tokens[p-1].v
-			return {k="post", op=op, arg=e}
+			return {k="post", op=tokens[p-1].v, arg=e}
 		end
 		return e
 	end
@@ -281,11 +221,9 @@ function JS.parse(tokens)
 			local left = nextFn()
 			while true do
 				local c = cur()
-				if c.t \~= "op" or not precs[c.v] then break end
-				local op = c.v
-				p = p + 1
-				local right = nextFn()
-				left = {k="bin", op=op, left=left, right=right}
+				if c.t ~= "op" or not precs[c.v] then break end
+				local op = c.v ; p = p + 1
+				left = {k="bin", op=op, left=left, right=nextFn()}
 			end
 			return left
 		end
@@ -299,16 +237,12 @@ function JS.parse(tokens)
 
 	local function parseAnd()
 		local left = parseEq()
-		while tryOp("&&") do
-			left = {k="and", left=left, right=parseEq()}
-		end
+		while tryOp("&&") do left = {k="and", left=left, right=parseEq()} end
 		return left
 	end
 	local function parseOr()
 		local left = parseAnd()
-		while tryOp("||") do
-			left = {k="or", left=left, right=parseAnd()}
-		end
+		while tryOp("||") do left = {k="or", left=left, right=parseAnd()} end
 		return left
 	end
 	local function parseCond()
@@ -316,8 +250,7 @@ function JS.parse(tokens)
 		if tryOp("?") then
 			local a = parseAssign()
 			eat("op", ":")
-			local b = parseAssign()
-			return {k="cond", c=c, a=a, b=b}
+			return {k="cond", c=c, a=a, b=parseAssign()}
 		end
 		return c
 	end
@@ -326,34 +259,26 @@ function JS.parse(tokens)
 		local left = parseCond()
 		local c = cur()
 		if c.t == "op" and (c.v == "=" or c.v == "+=" or c.v == "-=" or c.v == "*=" or c.v == "/=" or c.v == "%=") then
-			local op = c.v
-			p = p + 1
-			local right = parseAssign()
-			return {k="assign", op=op, left=left, right=right}
+			local op = c.v ; p = p + 1
+			return {k="assign", op=op, left=left, right=parseAssign()}
 		end
 		if tryOp("=>") then
-			local params = {}
-			if left.k == "id" then params = {left.name} end
-			local body = parseAssign()
-			return {k="fn", name=nil, params=params, body={k="block", body={{k="return", expr=body}}}, arrow=true}
+			local params = left.k == "id" and {left.name} or {}
+			return {k="fn", name=nil, params=params, body={k="block", body={{k="return", expr=parseAssign()}}}, arrow=true}
 		end
 		return left
 	end
 
 	parseExpr = function()
 		local e = parseAssign()
-		while tryOp(",") do
-			e = {k="seq", left=e, right=parseAssign()}
-		end
+		while tryOp(",") do e = {k="seq", left=e, right=parseAssign()} end
 		return e
 	end
 
 	parseBlock = function()
 		eat("op", "{")
 		local body = {}
-		while not atOp("}") and not at("eof") do
-			body[#body+1] = parseStmt()
-		end
+		while not atOp("}") and not at("eof") do body[#body+1] = parseStmt() end
 		eat("op", "}")
 		return {k="block", body=body}
 	end
@@ -366,8 +291,7 @@ function JS.parse(tokens)
 			local decls = {}
 			repeat
 				local name = eat("ident").v
-				local init = nil
-				if tryOp("=") then init = parseAssign() end
+				local init = tryOp("=") and parseAssign() or nil
 				decls[#decls+1] = {name=name, init=init}
 			until not tryOp(",")
 			tryOp(";")
@@ -383,8 +307,7 @@ function JS.parse(tokens)
 				if not tryOp(",") then break end
 			end
 			eat("op", ")")
-			local body = parseBlock()
-			return {k="fndecl", name=name, params=params, body=body}
+			return {k="fndecl", name=name, params=params, body=parseBlock()}
 		end
 		if at("if") then
 			p = p + 1
@@ -393,7 +316,7 @@ function JS.parse(tokens)
 			eat("op", ")")
 			local thenS = parseStmt()
 			local elseS = nil
-			if at("else") then p = p + 1 elseS = parseStmt() end
+			if at("else") then p = p + 1 ; elseS = parseStmt() end
 			return {k="if", cond=cond, thenS=thenS, elseS=elseS}
 		end
 		if at("while") then
@@ -420,8 +343,7 @@ function JS.parse(tokens)
 			if at("var") or at("let") or at("const") then
 				init = parseStmt()
 			elseif atOp(";") then
-				p = p + 1
-				init = {k="empty"}
+				p = p + 1 ; init = {k="empty"}
 			else
 				init = {k="expr", expr=parseExpr()}
 				eat("op", ";")
@@ -434,8 +356,7 @@ function JS.parse(tokens)
 		end
 		if at("return") then
 			p = p + 1
-			local expr = nil
-			if not atOp(";") and not atOp("}") then expr = parseExpr() end
+			local expr = (not atOp(";") and not atOp("}")) and parseExpr() or nil
 			tryOp(";")
 			return {k="return", expr=expr}
 		end
@@ -459,10 +380,7 @@ function JS.parse(tokens)
 				end
 				catchBody = parseBlock()
 			end
-			if at("finally") then
-				p = p + 1
-				finallyBody = parseBlock()
-			end
+			if at("finally") then p = p + 1 ; finallyBody = parseBlock() end
 			return {k="try", body=body, catchName=catchName, catchBody=catchBody, finallyBody=finallyBody}
 		end
 		local e = parseExpr()
@@ -471,9 +389,7 @@ function JS.parse(tokens)
 	end
 
 	local body = {}
-	while not at("eof") do
-		body[#body+1] = parseStmt()
-	end
+	while not at("eof") do body[#body+1] = parseStmt() end
 	return {k="program", body=body}
 end
 
@@ -484,7 +400,6 @@ local function jsType(v)
 	if t == "table" then
 		if v.__js == "undefined" then return "undefined" end
 		if v.__fn then return "function" end
-		if v.__dom then return "object" end
 		return "object"
 	end
 	if t == "number" then return "number" end
@@ -495,8 +410,7 @@ local function jsType(v)
 end
 
 local function jsTruthy(v)
-	if v == nil or v == UNDEF or v == false or v == 0 or v == "" then return false end
-	return true
+	return not (v == nil or v == UNDEF or v == false or v == 0 or v == "")
 end
 
 local function jsToNumber(v)
@@ -526,7 +440,7 @@ local function jsEnvGet(env, name)
 	local e = env
 	while e do
 		if e.__defined and e.__defined[name] then return e.__vars[name] end
-		if rawget(e.__vars, name) \~= nil then return e.__vars[name] end
+		if rawget(e.__vars, name) ~= nil then return e.__vars[name] end
 		e = e.__parent
 	end
 	return UNDEF
@@ -535,8 +449,7 @@ end
 local function jsEnvHas(env, name)
 	local e = env
 	while e do
-		if e.__defined and e.__defined[name] then return true, e end
-		if rawget(e.__vars, name) \~= nil then return true, e end
+		if (e.__defined and e.__defined[name]) or rawget(e.__vars, name) ~= nil then return true, e end
 		e = e.__parent
 	end
 	return false, nil
@@ -544,30 +457,21 @@ end
 
 local function jsEnvSet(env, name, val)
 	local has, e = jsEnvHas(env, name)
-	if has and e then
-		e.__vars[name] = val
-		return
-	end
+	if has and e then e.__vars[name] = val return end
 	env.__vars[name] = val
-	env.__defined = env.__defined or {}
 	env.__defined[name] = true
 end
 
 local function jsEnvDecl(env, name, val)
 	env.__vars[name] = val
-	env.__defined = env.__defined or {}
 	env.__defined[name] = true
 end
 
 local function jsMakeFn(params, body, closureEnv, name)
-	return {
-		__fn = true,
-		params = params,
-		body = body,
-		env = closureEnv,
-		name = name,
-	}
+	return {__fn = true, params = params, body = body, env = closureEnv, name = name}
 end
+
+local jsExec
 
 local function jsGetProp(obj, key)
 	if obj == nil or obj == UNDEF then return UNDEF end
@@ -576,17 +480,127 @@ local function jsGetProp(obj, key)
 		if key == "length" then return #obj end
 		local idx = tonumber(key)
 		if idx and idx >= 0 and idx < #obj then return obj:sub(idx+1, idx+1) end
+		if key == "charAt" then
+			return function(_, args)
+				local i = (tonumber(args[1]) or 0) + 1
+				return obj:sub(i, i)
+			end
+		end
+		if key == "substring" or key == "substr" or key == "slice" then
+			return function(_, args)
+				local a = (tonumber(args[1]) or 0) + 1
+				local b = args[2] and ((tonumber(args[2]) or 0) + 1) or nil
+				return obj:sub(a, b and b-1 or nil)
+			end
+		end
+		if key == "indexOf" then
+			return function(_, args)
+				local s = tostring(args[1] or "")
+				local pos = obj:find(s, 1, true)
+				return pos and (pos-1) or -1
+			end
+		end
+		if key == "toLowerCase" then return function() return obj:lower() end end
+		if key == "toUpperCase" then return function() return obj:upper() end end
+		if key == "trim" then return function() return obj:match("^%s*(.-)%s*$") end end
+		if key == "split" then
+			return function(_, args)
+				local sep = tostring(args[1] or "")
+				local t = {}
+				if sep == "" then
+					for i = 1, #obj do t[i] = obj:sub(i,i) end
+				else
+					for part in (obj..sep):gmatch("(.-)"..sep:gsub("(%W)","%%%1")) do t[#t+1] = part end
+				end
+				t.length = #t
+				return t
+			end
+		end
+		if key == "replace" then
+			return function(_, args)
+				return (obj:gsub(tostring(args[1] or ""), tostring(args[2] or ""), 1))
+			end
+		end
 		return UNDEF
 	end
-	if type(obj) \~= "table" then return UNDEF end
-	if obj.__dom and obj.props and obj.props[key] \~= nil then return obj.props[key] end
+	if type(obj) ~= "table" then return UNDEF end
+
+	if obj.length ~= nil then
+		if key == "push" then
+			return function(this, args)
+				for _, v in ipairs(args) do this[#this+1] = v end
+				this.length = #this
+				return this.length
+			end
+		end
+		if key == "pop" then
+			return function(this)
+				local v = this[#this]
+				this[#this] = nil
+				this.length = #this
+				return v
+			end
+		end
+		if key == "shift" then
+			return function(this)
+				local v = this[1]
+				table.remove(this, 1)
+				this.length = #this
+				return v
+			end
+		end
+		if key == "join" then
+			return function(this, args)
+				local sep = tostring(args[1] or ",")
+				local parts = {}
+				for i = 1, (this.length or #this) do parts[i] = jsToString(this[i]) end
+				return table.concat(parts, sep)
+			end
+		end
+		if key == "slice" then
+			return function(this, args)
+				local a = (tonumber(args[1]) or 0) + 1
+				local b = args[2] and (tonumber(args[2]) or 0) or (this.length or #this)
+				local out = {}
+				for i = a, b do out[#out+1] = this[i] end
+				out.length = #out
+				return out
+			end
+		end
+		if key == "forEach" or key == "map" or key == "filter" then
+			return function(this, args, ctx)
+				local fn = args[1]
+				if type(fn) ~= "table" or not fn.__fn then return key == "forEach" and UNDEF or {} end
+				local out = {}
+				for i = 1, (this.length or #this) do
+					local child = jsNewEnv(fn.env)
+					jsEnvDecl(child, fn.params[1] or "v", this[i])
+					jsEnvDecl(child, fn.params[2] or "i", i-1)
+					jsEnvDecl(child, fn.params[3] or "arr", this)
+					local prev = ctx.this
+					ctx.this = this
+					local ok, res = pcall(function() return jsExec(fn.body, child, ctx) end)
+					ctx.this = prev
+					local val = (ok and type(res) == "table" and res.__ret) and res.v or UNDEF
+					if key == "map" then out[#out+1] = val
+					elseif key == "filter" and jsTruthy(val) then out[#out+1] = this[i]
+					end
+				end
+				if key == "forEach" then return UNDEF end
+				out.length = #out
+				return out
+			end
+		end
+	end
+
+	if obj.__dom and obj.props and obj.props[key] ~= nil then return obj.props[key] end
 	local v = obj[key]
 	if v == nil then return UNDEF end
 	return v
 end
 
 local function jsSetProp(obj, key, val, ctx)
-	if obj == nil or obj == UNDEF or type(obj) \~= "table" then return end
+	if obj == nil or obj == UNDEF or type(obj) ~= "table" then return end
 	key = tostring(key)
 	if obj.__dom then
 		obj.props = obj.props or {}
@@ -597,12 +611,12 @@ local function jsSetProp(obj, key, val, ctx)
 		return
 	end
 	obj[key] = val
-	if ctx and key == "href" and obj == ctx.location and type(val) == "string" and val \~= "" then
+	if ctx and key == "href" and obj == ctx.location and type(val) == "string" and val ~= "" then
 		ctx.redirect = val
 	end
 end
 
-local jsEval, jsExec
+local jsEval
 
 jsEval = function(node, env, ctx)
 	ctx = ctx or {ops=0, this=nil, write="", redirect=nil, logs={}}
@@ -623,14 +637,10 @@ jsEval = function(node, env, ctx)
 	end
 	if k == "obj" then
 		local o = {}
-		for _, pr in ipairs(node.props) do
-			o[pr.key] = jsEval(pr.val, env, ctx)
-		end
+		for _, pr in ipairs(node.props) do o[pr.key] = jsEval(pr.val, env, ctx) end
 		return o
 	end
-	if k == "fn" then
-		return jsMakeFn(node.params, node.body, env, node.name)
-	end
+	if k == "fn" then return jsMakeFn(node.params, node.body, env, node.name) end
 	if k == "member" or k == "index" then
 		local obj = jsEval(node.obj, env, ctx)
 		local prop = (k == "member") and node.prop or jsEval(node.idx, env, ctx)
@@ -648,20 +658,16 @@ jsEval = function(node, env, ctx)
 		end
 		local args = {}
 		for i, a in ipairs(node.args) do args[i] = jsEval(a, env, ctx) end
-		if type(callee) == "function" then
-			return callee(thisObj, args, ctx)
-		end
+		if type(callee) == "function" then return callee(thisObj, args, ctx) end
 		if type(callee) == "table" and callee.__fn then
 			local child = jsNewEnv(callee.env)
 			for i, pname in ipairs(callee.params) do
-				jsEnvDecl(child, pname, args[i] \~= nil and args[i] or UNDEF)
+				jsEnvDecl(child, pname, args[i] ~= nil and args[i] or UNDEF)
 			end
 			jsEnvDecl(child, "arguments", args)
 			local prev = ctx.this
 			ctx.this = thisObj
-			local ok, res = pcall(function()
-				return jsExec(callee.body, child, ctx)
-			end)
+			local ok, res = pcall(function() return jsExec(callee.body, child, ctx) end)
 			ctx.this = prev
 			if not ok then
 				if type(res) == "table" and res.__ret then return res.v end
@@ -679,14 +685,10 @@ jsEval = function(node, env, ctx)
 			local ctor = jsEval(callee.callee, env, ctx)
 			local args = {}
 			for i, a in ipairs(callee.args) do args[i] = jsEval(a, env, ctx) end
-			if type(ctor) == "function" then
-				return ctor(obj, args, ctx) or obj
-			end
+			if type(ctor) == "function" then return ctor(obj, args, ctx) or obj end
 			if type(ctor) == "table" and ctor.__fn then
 				local child = jsNewEnv(ctor.env)
-				for i, pname in ipairs(ctor.params) do
-					jsEnvDecl(child, pname, args[i] or UNDEF)
-				end
+				for i, pname in ipairs(ctor.params) do jsEnvDecl(child, pname, args[i] or UNDEF) end
 				local prev = ctx.this
 				ctx.this = obj
 				pcall(function() jsExec(ctor.body, child, ctx) end)
@@ -710,19 +712,17 @@ jsEval = function(node, env, ctx)
 		if node.op == "!" then return not jsTruthy(a) end
 		if node.op == "-" then return -jsToNumber(a) end
 		if node.op == "+" then return jsToNumber(a) end
-		if node.op == "\~" then return bit32 and bit32.bnot(jsToNumber(a)) or 0 end
+		if node.op == "~" then return bit32 and bit32.bnot(jsToNumber(a)) or 0 end
 		if node.op == "typeof" then return jsType(a) end
 		if node.op == "void" then return UNDEF end
 		return UNDEF
 	end
 	if k == "bin" then
-		local op = node.op
 		local l = jsEval(node.left, env, ctx)
 		local r = jsEval(node.right, env, ctx)
+		local op = node.op
 		if op == "+" then
-			if type(l) == "string" or type(r) == "string" then
-				return jsToString(l) .. jsToString(r)
-			end
+			if type(l) == "string" or type(r) == "string" then return jsToString(l) .. jsToString(r) end
 			return jsToNumber(l) + jsToNumber(r)
 		end
 		if op == "-" then return jsToNumber(l) - jsToNumber(r) end
@@ -735,7 +735,7 @@ jsEval = function(node, env, ctx)
 		if op == "<=" then return jsToNumber(l) <= jsToNumber(r) end
 		if op == ">=" then return jsToNumber(l) >= jsToNumber(r) end
 		if op == "==" or op == "===" then return l == r end
-		if op == "!=" or op == "!==" then return l \~= r end
+		if op == "!=" or op == "!==" then return l ~= r end
 		return UNDEF
 	end
 	if k == "and" then
@@ -749,8 +749,7 @@ jsEval = function(node, env, ctx)
 		return jsEval(node.right, env, ctx)
 	end
 	if k == "cond" then
-		if jsTruthy(jsEval(node.c, env, ctx)) then return jsEval(node.a, env, ctx) end
-		return jsEval(node.b, env, ctx)
+		return jsTruthy(jsEval(node.c, env, ctx)) and jsEval(node.a, env, ctx) or jsEval(node.b, env, ctx)
 	end
 	if k == "seq" then
 		jsEval(node.left, env, ctx)
@@ -760,15 +759,14 @@ jsEval = function(node, env, ctx)
 		local right = jsEval(node.right, env, ctx)
 		local left = node.left
 		local val = right
-		if node.op \~= "=" then
+		if node.op ~= "=" then
 			local cur
 			if left.k == "id" then cur = jsEnvGet(env, left.name)
 			elseif left.k == "member" then cur = jsGetProp(jsEval(left.obj, env, ctx), left.prop)
 			elseif left.k == "index" then cur = jsGetProp(jsEval(left.obj, env, ctx), jsEval(left.idx, env, ctx))
 			else cur = UNDEF end
 			if node.op == "+=" then
-				if type(cur) == "string" or type(right) == "string" then val = jsToString(cur)..jsToString(right)
-				else val = jsToNumber(cur)+jsToNumber(right) end
+				val = (type(cur) == "string" or type(right) == "string") and (jsToString(cur)..jsToString(right)) or (jsToNumber(cur)+jsToNumber(right))
 			elseif node.op == "-=" then val = jsToNumber(cur)-jsToNumber(right)
 			elseif node.op == "*=" then val = jsToNumber(cur)*jsToNumber(right)
 			elseif node.op == "/=" then val = jsToNumber(cur)/jsToNumber(right)
@@ -783,15 +781,12 @@ jsEval = function(node, env, ctx)
 	end
 	if k == "pre" or k == "post" then
 		local left = node.arg
-		local cur
-		if left.k == "id" then cur = jsEnvGet(env, left.name)
-		elseif left.k == "member" then cur = jsGetProp(jsEval(left.obj, env, ctx), left.prop)
-		else cur = 0 end
+		local cur = left.k == "id" and jsEnvGet(env, left.name)
+			or (left.k == "member" and jsGetProp(jsEval(left.obj, env, ctx), left.prop)) or 0
 		local n = jsToNumber(cur)
 		local nv = (node.op == "++") and (n+1) or (n-1)
 		if left.k == "id" then jsEnvSet(env, left.name, nv)
-		elseif left.k == "member" then jsSetProp(jsEval(left.obj, env, ctx), left.prop, nv, ctx)
-		end
+		elseif left.k == "member" then jsSetProp(jsEval(left.obj, env, ctx), left.prop, nv, ctx) end
 		return (k == "pre") and nv or n
 	end
 	return UNDEF
@@ -823,8 +818,7 @@ jsExec = function(node, env, ctx)
 	if k == "expr" then return jsEval(node.expr, env, ctx) end
 	if k == "var" then
 		for _, d in ipairs(node.decls) do
-			local v = d.init and jsEval(d.init, env, ctx) or UNDEF
-			jsEnvDecl(env, d.name, v)
+			jsEnvDecl(env, d.name, d.init and jsEval(d.init, env, ctx) or UNDEF)
 		end
 		return UNDEF
 	end
@@ -841,7 +835,7 @@ jsExec = function(node, env, ctx)
 		local guard = 0
 		while jsTruthy(jsEval(node.cond, env, ctx)) do
 			guard = guard + 1
-			if guard > 15000 then error("JS: bucle infinito", 0) end
+			if guard > 20000 then error("JS: bucle infinito", 0) end
 			local r = jsExec(node.body, env, ctx)
 			if type(r) == "table" then
 				if r.__ret then return r end
@@ -854,7 +848,7 @@ jsExec = function(node, env, ctx)
 		local guard = 0
 		repeat
 			guard = guard + 1
-			if guard > 15000 then error("JS: bucle infinito", 0) end
+			if guard > 20000 then error("JS: bucle infinito", 0) end
 			local r = jsExec(node.body, env, ctx)
 			if type(r) == "table" then
 				if r.__ret then return r end
@@ -869,7 +863,7 @@ jsExec = function(node, env, ctx)
 		while true do
 			if node.cond and not jsTruthy(jsEval(node.cond, env, ctx)) then break end
 			guard = guard + 1
-			if guard > 15000 then error("JS: bucle infinito", 0) end
+			if guard > 20000 then error("JS: bucle infinito", 0) end
 			local r = jsExec(node.body, env, ctx)
 			if type(r) == "table" then
 				if r.__ret then return r end
@@ -880,14 +874,11 @@ jsExec = function(node, env, ctx)
 		return UNDEF
 	end
 	if k == "return" then
-		local v = node.expr and jsEval(node.expr, env, ctx) or UNDEF
-		return {__ret=true, v=v}
+		return {__ret=true, v = node.expr and jsEval(node.expr, env, ctx) or UNDEF}
 	end
 	if k == "break" then return {__break=true} end
 	if k == "continue" then return {__continue=true} end
-	if k == "throw" then
-		error(jsToString(jsEval(node.expr, env, ctx)), 0)
-	end
+	if k == "throw" then error(jsToString(jsEval(node.expr, env, ctx)), 0) end
 	if k == "try" then
 		local ok, res = pcall(function() return jsExec(node.body, env, ctx) end)
 		if not ok then
@@ -895,9 +886,7 @@ jsExec = function(node, env, ctx)
 				local child = jsNewEnv(env)
 				if node.catchName then jsEnvDecl(child, node.catchName, tostring(res)) end
 				res = jsExec(node.catchBody, child, ctx)
-			else
-				error(res, 0)
-			end
+			else error(res, 0) end
 		end
 		if node.finallyBody then jsExec(node.finallyBody, env, ctx) end
 		return res
@@ -906,9 +895,7 @@ jsExec = function(node, env, ctx)
 end
 
 local function jsNative(fn)
-	return function(thisObj, args, ctx)
-		return fn(thisObj, args or {}, ctx)
-	end
+	return function(thisObj, args, ctx) return fn(thisObj, args or {}, ctx) end
 end
 
 function JS.buildStdlib(ctx, baseUrl)
@@ -933,7 +920,7 @@ function JS.buildStdlib(ctx, baseUrl)
 	end))
 	def("isNaN", jsNative(function(_, args)
 		local n = jsToNumber(args[1])
-		return n \~= n
+		return n ~= n
 	end))
 	def("String", jsNative(function(_, args) return jsToString(args[1]) end))
 	def("Number", jsNative(function(_, args) return jsToNumber(args[1]) end))
@@ -988,23 +975,23 @@ function JS.buildStdlib(ctx, baseUrl)
 		log = jsNative(function(_, a, c)
 			local parts = {}
 			for _, v in ipairs(a) do parts[#parts+1] = jsToString(v) end
-			local line = table.concat(parts, " ")
 			c.logs = c.logs or {}
-			c.logs[#c.logs+1] = line
+			c.logs[#c.logs+1] = table.concat(parts, " ")
 			return UNDEF
 		end),
 		warn  = jsNative(function(_, a, c) return global.console.log(nil, a, c) end),
 		error = jsNative(function(_, a, c) return global.console.log(nil, a, c) end),
 	})
 
-	local location = {}
-	location.href     = baseUrl or ""
-	location.pathname = (baseUrl or ""):match("https?://[^/]+(/[^?]*)") or "/"
-	location.search   = (baseUrl or ""):match("(%?.*)$") or ""
-	location.hash     = ""
-	location.assign   = jsNative(function(_, a, c)
+	local location = {
+		href     = baseUrl or "",
+		pathname = (baseUrl or ""):match("https?://[^/]+(/[^?]*)") or "/",
+		search   = (baseUrl or ""):match("(%?.*)$") or "",
+		hash     = "",
+	}
+	location.assign = jsNative(function(_, a, c)
 		local u = tostring(a[1] or "")
-		if u \~= "" then c.redirect = u end
+		if u ~= "" then c.redirect = u end
 		return UNDEF
 	end)
 	location.replace = location.assign
@@ -1025,17 +1012,14 @@ function JS.buildStdlib(ctx, baseUrl)
 		return UNDEF
 	end)
 	document.writeln = jsNative(function(_, a, c)
-		a = a or {}
-		a[#a+1] = "\n"
+		a = a or {} ; a[#a+1] = "\n"
 		return document.write(nil, a, c)
 	end)
 	document.getElementById = jsNative(function(_, a)
-		local id = tostring(a[1] or "")
-		return elementsById[id] or UNDEF
+		return elementsById[tostring(a[1] or "")] or UNDEF
 	end)
 	document.createElement = jsNative(function(_, a)
-		local tag = tostring(a[1] or "div"):lower()
-		return {__dom=true, tag=tag, props={}, children={}}
+		return {__dom=true, tag=tostring(a[1] or "div"):lower(), props={}, children={}}
 	end)
 	document.querySelector = jsNative(function(_, a)
 		local sel = tostring(a[1] or "")
@@ -1082,9 +1066,9 @@ function JS.buildStdlib(ctx, baseUrl)
 	window.console = global.console
 	window.innerWidth = 800
 	window.innerHeight = 600
-	window.navigator = {userAgent = "ClaudeBrowser/1.0"}
+	window.navigator = {userAgent = "ClaudeBrowser/2.0"}
 	window.encodeURIComponent = jsNative(function(_, a)
-		return (tostring(a[1] or ""):gsub("[^%w%-_%.\~]", function(c)
+		return (tostring(a[1] or ""):gsub("[^%w%-_%.~]", function(c)
 			return string.format("%%%02X", c:byte())
 		end))
 	end)
@@ -1105,7 +1089,7 @@ function JS.buildStdlib(ctx, baseUrl)
 	window.clearInterval = window.clearTimeout
 	window.alert = jsNative(function(_, a, c)
 		c.logs = c.logs or {}
-		c.logs[#c.logs+1] = "[alert] "..jsToString(a[1])
+		c.logs[#c.logs+1] = "[alert] " .. jsToString(a[1])
 		return UNDEF
 	end)
 
@@ -1118,7 +1102,7 @@ end
 
 function JS.run(code, baseUrl, opts)
 	opts = opts or {}
-	if type(code) \~= "string" or code == "" then
+	if type(code) ~= "string" or code == "" then
 		return {ok=true, write="", redirect=nil, logs={}}
 	end
 	if #code > JS_MAX_SCRIPT then code = code:sub(1, JS_MAX_SCRIPT) end
